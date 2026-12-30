@@ -164,6 +164,10 @@ class Api:
             if seg == ["price-history"]:
                 pid = self._int(query["product_id"], "product_id") if "product_id" in query else None
                 return 200, {"ok": True, "data": svc.list_price_history(pid, limit)}
+            if seg == ["commitment-reconciliation"]:
+                return 200, {"ok": True, "data": svc.list_commitment_reconciliation()}
+            if len(seg) == 3 and seg[0] == "inventory" and seg[2] == "commitments":
+                return 200, {"ok": True, "data": svc.inventory_commitments(self._int(seg[1]))}
             if seg == ["jurisdictions"]:
                 return 200, {"ok": True, "data": svc.list_jurisdictions()}
             if len(seg) == 3 and seg[0] == "products" and seg[2] == "lifecycle":
@@ -262,6 +266,10 @@ class Api:
                 return 200, svc.close_recall(self._int(seg[1]))
             if seg == ["inventory", "allocate"]:
                 return 200, svc.allocate_stock(body)
+            if seg == ["commitment-overlaps"]:
+                return 201, svc.add_commitment_overlap(body)
+            if len(seg) == 3 and seg[0] == "commitment-overlaps" and seg[2] == "release":
+                return 200, svc.release_commitment_overlap(self._int(seg[1]))
             if len(seg) == 3 and seg[0] == "reservations" and seg[2] == "release":
                 return 200, svc.release_reservation(self._int(seg[1]))
             if len(seg) == 3 and seg[0] == "quarantine" and seg[2] == "resolve":

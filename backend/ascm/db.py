@@ -664,6 +664,10 @@ CREATE TABLE IF NOT EXISTS jurisdictions (
     faulty_refund_days INTEGER DEFAULT 30, statutory_floor REAL DEFAULT 1.0, opened_return_allowed INTEGER DEFAULT 1,
     change_of_mind_statutory INTEGER DEFAULT 0, source TEXT, effective_date TEXT, version TEXT DEFAULT '1.0'
 );
+CREATE TABLE IF NOT EXISTS commitment_overlaps (
+    id INTEGER PRIMARY KEY, code TEXT UNIQUE, inventory_id INTEGER REFERENCES inventory(id), batch_id INTEGER REFERENCES stock_batches(id),
+    qty REAL, note TEXT, status TEXT DEFAULT 'active', created_at TEXT, released_at TEXT
+);
 CREATE INDEX IF NOT EXISTS idx_offers_product ON offers(product_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_returns_idem ON returns(idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_mp_product ON marketplace_offers(product_id);

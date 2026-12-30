@@ -1499,6 +1499,117 @@ class CommerceMixin:
         self._event("ReservationReleased", "inventory", r["product_id"], f"{r['code']} released ({r['qty']:g}).", "info")
         return {"ok": True, "reservation": q1(self.conn, "SELECT * FROM reservations WHERE id=?", (res_id,))}
 
+    # ------------------------------------------------------------------ #
+    # WP004-B: inventory commitment accounting (warehouse holds vs lot reservations)
+    # ------------------------------------------------------------------ #
+    def _commitment_report(self, inv_row):
+        inv_id = inv_row["id"]
+        physical = float(inv_row["on_hand"] or 0)
+        warehouse_hold = float(inv_row["reserved"] or 0)
+        batches = q(self.conn, "SELECT * FROM stock_batches WHERE inventory_id=?", (inv_id,))
+        lot_reserved = round(sum(float(b["reserved"] or 0) for b in batches), 2)
+        overlaps = q(self.conn, "SELECT * FROM commitment_overlaps WHERE inventory_id=? AND status='active' ORDER BY id", (inv_id,))
+        verified_overlap = round(min(sum(float(o["qty"] or 0) for o in overlaps), warehouse_hold, lot_reserved), 2)
+        distinct = round(warehouse_hold + lot_reserved - verified_overlap, 2)
+        oversold = distinct > physical + 1e-9
+        uncommitted = round(max(0.0, physical - distinct), 2)
+        today_s = engines.today_date().isoformat()
+        eligible = [b for b in batches if b["status"] == "available" and not b.get("recall_id")
+                    and (not b.get("expiry_date") or str(b["expiry_date"])[:10] >= today_s)]
+        if batches:
+            eligible_unreserved = round(sum(max(0.0, float(b["qty"] or 0) - float(b["reserved"] or 0)) for b in eligible), 2)
+            saleable = round(min(uncommitted, eligible_unreserved), 2)
+        else:
+            eligible_unreserved = None
+            saleable = uncommitted
+        return {
+            "inventory_id": inv_id, "product_id": inv_row["product_id"], "warehouse": inv_row["warehouse"],
+            "physical": round(physical, 2), "warehouse_hold": round(warehouse_hold, 2), "lot_reserved": lot_reserved,
+            "verified_overlap": verified_overlap, "distinct_committed": distinct, "uncommitted": uncommitted,
+            "oversold": oversold, "oversold_by": round(max(0.0, distinct - physical), 2),
+            "eligible_lot_unreserved": eligible_unreserved, "saleable": saleable,
+            "overlaps": overlaps,
+            "batches": [{"id": b["id"], "lot_code": b["lot_code"], "qty": b["qty"], "reserved": b["reserved"],
+                         "status": b["status"], "expiry_date": b.get("expiry_date")} for b in batches],
+            "model": "distinct_committed = warehouse_hold + lot_reserved - verified_overlap; uncommitted = max(0, physical - distinct_committed); saleable = min(uncommitted, eligible_lot_unreserved)",
+        }
+
+    def inventory_commitments(self, inventory_id):
+        inv = q1(self.conn, """SELECT i.*, p.name AS product_name, p.sku, p.unit FROM inventory i
+                               JOIN products p ON p.id = i.product_id WHERE i.id=?""", (int(inventory_id),))
+        if not inv:
+            raise ServiceError("Unknown inventory item", 404)
+        row = dict(inv)
+        row.pop("product_name", None)
+        rep = self._commitment_report(row)
+        rep["product_name"] = inv["product_name"]
+        return rep
+
+    def list_commitment_reconciliation(self):
+        rows = []
+        for inv in self._inventory_rows():
+            r = self._commitment_report(dict(inv))
+            r["product_name"] = inv["product_name"]
+            r["sku"] = inv["sku"]
+            r["unit"] = inv["unit"]
+            if r["warehouse_hold"] or r["lot_reserved"] or r["overlaps"] or r["oversold"]:
+                rows.append(r)
+        totals = {
+            "physical": round(sum(r["physical"] for r in rows), 2),
+            "warehouse_hold": round(sum(r["warehouse_hold"] for r in rows), 2),
+            "lot_reserved": round(sum(r["lot_reserved"] for r in rows), 2),
+            "verified_overlap": round(sum(r["verified_overlap"] for r in rows), 2),
+            "distinct_committed": round(sum(r["distinct_committed"] for r in rows), 2),
+            "uncommitted": round(sum(r["uncommitted"] for r in rows), 2),
+            "saleable": round(sum(r["saleable"] for r in rows), 2),
+            "oversold_items": sum(1 for r in rows if r["oversold"]),
+        }
+        return {"items": rows, "totals": totals, "generated_at": engines.now_iso(),
+                "model": "warehouse holds and lot reservations are separate commitments; verified_overlap records explicit overlap relationships so the same commitment is never counted twice."}
+
+    def add_commitment_overlap(self, body):
+        body = body or {}
+        try:
+            inv = q1(self.conn, "SELECT * FROM inventory WHERE id=?", (int(body.get("inventory_id")),))
+            batch = q1(self.conn, "SELECT * FROM stock_batches WHERE id=?", (int(body.get("batch_id")),))
+            qty = float(body.get("qty") or 0)
+        except (TypeError, ValueError):
+            raise ServiceError("inventory_id, batch_id and qty are required", 422)
+        if not inv or not batch:
+            raise ServiceError("Unknown inventory item or batch", 404)
+        if int(batch["inventory_id"]) != int(inv["id"]):
+            raise ServiceError("Batch does not belong to that inventory item", 422)
+        if qty <= 0:
+            raise ServiceError("qty must be greater than zero", 422)
+        hold = float(inv["reserved"] or 0)
+        lot_res = float(batch["reserved"] or 0)
+        existing_batch = float(q1(self.conn, "SELECT COALESCE(SUM(qty),0) AS s FROM commitment_overlaps WHERE batch_id=? AND status='active'", (batch["id"],))["s"] or 0)
+        existing_inv = float(q1(self.conn, "SELECT COALESCE(SUM(qty),0) AS s FROM commitment_overlaps WHERE inventory_id=? AND status='active'", (inv["id"],))["s"] or 0)
+        if existing_batch + qty > lot_res + 1e-9:
+            return {"ok": False, "message": f"Verified overlap cannot exceed the batch's lot reservation ({lot_res:g}; already verified {existing_batch:g})"}
+        if existing_inv + qty > hold + 1e-9:
+            return {"ok": False, "message": f"Verified overlap cannot exceed the warehouse hold ({hold:g}; already verified {existing_inv:g})"}
+        code = self._next_doc("commitment_overlaps", "OVL")
+        oid = insert(self.conn, "commitment_overlaps", dict(code=code, inventory_id=inv["id"], batch_id=batch["id"],
+                                                            qty=round(qty, 4), note=(body.get("note") or "").strip() or None,
+                                                            status="active", created_at=engines.now_iso(), released_at=None))
+        self._event("CommitmentOverlapVerified", "inventory", inv["id"],
+                    f"{code}: {qty:g} units of warehouse hold verified as overlapping lot {batch['lot_code']} reservation — counted once.", "info")
+        self._audit("warehouse", "commitment.overlap", "inventory", inv["id"], f"{code} {qty:g}")
+        return {"ok": True, "overlap": q1(self.conn, "SELECT * FROM commitment_overlaps WHERE id=?", (oid,)),
+                "report": self.inventory_commitments(inv["id"])}
+
+    def release_commitment_overlap(self, oid):
+        o = q1(self.conn, "SELECT * FROM commitment_overlaps WHERE id=?", (oid,))
+        if not o:
+            raise ServiceError("Unknown commitment overlap", 404)
+        if o["status"] != "active":
+            return {"ok": False, "message": f"Overlap is already {o['status']}"}
+        execute(self.conn, "UPDATE commitment_overlaps SET status='released', released_at=? WHERE id=?", (engines.now_iso(), oid))
+        self._event("CommitmentOverlapReleased", "inventory", o["inventory_id"], f"{o['code']} released ({o['qty']:g}) — overlap no longer counted.", "info")
+        return {"ok": True, "overlap": q1(self.conn, "SELECT * FROM commitment_overlaps WHERE id=?", (oid,)),
+                "report": self.inventory_commitments(o["inventory_id"])}
+
     def commerce_summary(self):
         prod_rows = q(self.conn, "SELECT * FROM products")
         by_type: dict[str, int] = {}
