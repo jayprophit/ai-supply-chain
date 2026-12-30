@@ -1,0 +1,486 @@
+/* ASCM offline demo engine — all-commerce extension (channels, marketplaces, food/digital/labour/transport,
+   fulfilment options, sales orders, worker bookings). Mirrors backend/ascm/commerce.py. */
+(function () {
+  "use strict";
+  const U = window.DemoBackendUtil;
+  const proto = window.DemoBackend.prototype;
+  const CONNECTOR_MAP = { "Amazon (FBA)": 21, "Amazon Fresh": 22, "eBay": 23, "Etsy": 24 };
+  const SHELF = (product, days) => product.shelf_life_days !== null && product.shelf_life_days !== undefined && days > Math.max(0, Number(product.shelf_life_days) - 1);
+
+  function parseWorker(w) { return Object.assign({}, w, { skills: U.jl(w.skills, []), certifications: U.jl(w.certifications, []) }); }
+  function todayStr() { return U.todayUTC().toISOString().slice(0, 10); }
+  function plusDaysISO(n) { return U.addDaysISO(n); }
+  function addDaysStr(days) { return plusDaysISO(days); }
+
+  /* ---------------- extra candidate sources ---------------- */
+  proto._connectorSupplier = function (marketplace) {
+    const sid = CONNECTOR_MAP[marketplace] || null;
+    const row = sid ? this.t("suppliers").find((s) => Number(s.id) === sid) : null;
+    if (row) return Object.assign({}, row);
+    return { id: sid, name: marketplace, category: "Marketplace connector", city: "Online", region: "", country: "UK", lat: null, lon: null, rating: 4.5, on_time_rate: 0.94, quality_score: 0.9, risk_score: 0.08, preferred: 0, banned: 0, lead_time_days: 1, delivery: 1, pickup: 0, certifications: [], sustainability: 0.42, monthly_capacity_units: 0 };
+  };
+
+  proto._extraBase = function (product, offer, supFull, source, sourceId, sourceName, lat, lon, qty, requiredBy, reason, meta) {
+    const pub = this.publicSupplier(supFull); pub.rating = U.num(supFull.rating, 4.3);
+    const landed = U.landedCost(offer, supFull, qty, requiredBy);
+    const distance = (supFull.lat !== null && supFull.lat !== undefined) ? U.rnd(U.haversine(supFull.lat, supFull.lon, lat, lon), 1) : 30.0;
+    return {
+      offer_id: null, offer, supplier: pub, product, supplier_id: supFull.id !== undefined ? supFull.id : null, product_id: product.id,
+      match_level: "EXACT", distance_km: distance, eta_days: landed.eta_days, quality_score: U.num(offer.quality_score, 0.9), landed,
+      feasible: reason === null, excluded_reason: reason || null, source, source_id: sourceId, source_name: sourceName, meta: meta || {}
+    };
+  };
+
+  proto._extraCandidates = function (product, qty, requiredBy, lat, lon, today) {
+    const p = product, ct = p.commerce_type || "materials", extras = [];
+    if (p.marketplace_ok) {
+      for (const m of this.t("marketplace_offers").filter((x) => Number(x.product_id) === Number(p.id) && x.active)) {
+        const sup = Object.assign({}, this._connectorSupplier(m.marketplace));
+        const rating = U.num(m.rating, 4.4);
+        Object.assign(sup, { rating, on_time_rate: U.num(m.delivery_days, 0) <= 1 ? 0.97 : 0.88, quality_score: Math.min(1, rating / 5), risk_score: U.rnd(Math.max(0.04, (5 - rating) * 0.06), 2), preferred: 0, sustainability: 0.42, lead_time_days: U.num(m.delivery_days, 0) });
+        const offer = { id: null, supplier_id: sup.id, product_id: p.id, unit_price: U.num(m.price), stock_qty: U.num(m.stock_qty), min_order_qty: 1, lead_time_days: U.num(m.delivery_days), delivery_cost: U.num(m.shipping_cost), delivery_days: 0, tax_rate: 0, duty_rate: 0, insurance_rate: 0, handling_fee: 0, discount_pct: 0, discount_min_qty: 0, quality_score: Math.min(1, rating / 5), delivery_available: 1, valid_until: null, cold_chain: U.num(m.cold_chain) };
+        let reason = null;
+        if (p.cold_chain && !U.num(m.cold_chain)) reason = "Cold-chain capability required";
+        else if (SHELF(p, U.num(m.delivery_days))) reason = "Shelf life (" + U.num(p.shelf_life_days) + "d) too short for a " + U.num(m.delivery_days) + "d delivery";
+        else if (U.num(m.stock_qty) < qty) reason = "Insufficient marketplace stock (" + U.num(m.stock_qty) + " available)";
+        const cand = this._extraBase(p, offer, sup, "marketplace", m.id, m.marketplace, lat, lon, qty, requiredBy, reason, Object.assign({}, m));
+        extras.push(cand);
+      }
+    }
+    if (ct === "labour") {
+      const skill = p.service_skill, reqCerts = p.required_certs || [];
+      for (const raw of this.t("workers")) {
+        const wk = parseWorker(raw);
+        if (skill && !(wk.skills || []).includes(skill)) continue;
+        const rating = U.num(wk.rating, 4.5);
+        const distance = U.rnd(U.haversine(wk.lat, wk.lon, lat, lon), 1);
+        const travel = U.rnd(0.45 * distance * 2, 2);
+        const sup = { id: null, name: wk.name, category: wk.trade, city: wk.city, region: "", rating, on_time_rate: U.num(wk.on_time_rate, 0.93), quality_score: Math.min(1, rating / 5), risk_score: U.rnd(Math.max(0.04, (5 - rating) * 0.06), 2), preferred: 0, banned: 0, sustainability: 0.55, lead_time_days: 1, delivery: 1, pickup: 0, lat: wk.lat, lon: wk.lon, monthly_capacity_units: Math.round(30 * U.num(wk.radius_km, 40) / 40) };
+        const offer = { id: null, supplier_id: null, product_id: p.id, unit_price: U.num(wk.day_rate), stock_qty: 60, min_order_qty: 1, lead_time_days: 1, delivery_cost: travel, delivery_days: 0, tax_rate: 0.2, duty_rate: 0, insurance_rate: 0, handling_fee: 0, discount_pct: 0, discount_min_qty: 0, quality_score: Math.min(1, rating / 5), delivery_available: 1, valid_until: null, cold_chain: 0 };
+        const missing = (reqCerts || []).filter((c) => !(wk.certifications || []).includes(c));
+        let reason = null;
+        if (!wk.available) reason = "Worker currently booked";
+        else if (missing.length) reason = "Missing certification: " + missing.join(", ");
+        const cand = this._extraBase(p, offer, sup, "worker", wk.id, wk.name, lat, lon, qty, requiredBy, reason, wk);
+        cand.supplier.id = null;
+        extras.push(cand);
+      }
+    }
+    if (ct === "transport") {
+      const dtype = (U.jl(p.spec, {}) || {}).delivery_type;
+      for (const ds of this.t("delivery_services").filter((d) => d.available)) {
+        if (dtype && ds.service_type !== dtype) continue;
+        if (p.cold_chain && !ds.cold_chain) continue;
+        const distance = 15.0;
+        const unitCost = U.rnd(U.num(ds.base_cost) + U.num(ds.per_km) * distance, 2);
+        const sup = { id: null, name: ds.carrier, category: "Delivery service", city: "Local", region: "", rating: 4.5, on_time_rate: 0.94, quality_score: 0.9, risk_score: 0.08, preferred: 1, banned: 0, sustainability: 0.55, lead_time_days: U.num(ds.speed_days), delivery: 1, pickup: 0, lat: null, lon: null };
+        const offer = { id: null, supplier_id: null, product_id: p.id, unit_price: unitCost, stock_qty: 999, min_order_qty: 1, lead_time_days: U.num(ds.speed_days), delivery_cost: 0, delivery_days: 0, tax_rate: 0.2, duty_rate: 0, insurance_rate: 0, handling_fee: 0, discount_pct: 0, discount_min_qty: 0, quality_score: 0.9, delivery_available: 1, valid_until: null, cold_chain: U.num(ds.cold_chain) };
+        extras.push(this._extraBase(p, offer, sup, "delivery", ds.id, ds.name, lat, lon, qty, requiredBy, null, Object.assign({}, ds)));
+      }
+    }
+    return extras;
+  };
+
+  /* ---------------- reference data ---------------- */
+  proto.listChannels = function () { return this.t("channels").slice().sort((a, b) => a.id - b.id); };
+  proto.listMarketplaceOffers = function (productId) {
+    const out = this.t("marketplace_offers").filter((m) => productId === null || productId === undefined || Number(m.product_id) === Number(productId)).map((m) => { const p = this.product(m.product_id) || {}; return Object.assign({}, m, { product_name: p.name, unit: p.unit, commerce_type: p.commerce_type, product_cold_chain: p.cold_chain }); });
+    return productId ? out.filter((m) => m.active).sort((a, b) => a.delivery_days - b.delivery_days || a.price - b.price) : out.sort((a, b) => a.product_id - b.product_id || a.price - b.price);
+  };
+  proto.listWorkers = function () { return this.t("workers").map(parseWorker).sort((a, b) => (b.available - a.available) || (b.rating - a.rating) || String(a.name).localeCompare(String(b.name))); };
+  proto.listDeliveryServices = function () { return this.t("delivery_services").slice().sort((a, b) => String(a.service_type).localeCompare(String(b.service_type)) || a.base_cost - b.base_cost); };
+  proto.listLabourBookings = function () {
+    return this.t("labour_bookings").slice().sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)) || b.id - a.id).map((b) => { const w = this.t("workers").find((x) => Number(x.id) === Number(b.worker_id)) || {}; return Object.assign({}, b, { worker_name: w.name, trade: w.trade, city: w.city }); });
+  };
+  proto.commerceSummary = function () {
+    const byType = {}; this.t("products").forEach((p) => { const ct = p.commerce_type || "materials"; byType[ct] = (byType[ct] || 0) + 1; });
+    const mps = Array.from(new Set(this.t("marketplace_offers").map((m) => m.marketplace))).sort();
+    const workers = this.t("workers"), so = this.t("sales_orders");
+    return {
+      commerce_types: Object.keys(byType).sort().map((k) => ({ type: k, count: byType[k] })),
+      channels: this.listChannels(),
+      marketplace_offers: this.t("marketplace_offers").filter((m) => m.active).length,
+      marketplaces: mps,
+      workers: { total: workers.length, available: workers.filter((w) => w.available).length },
+      delivery_services: this.t("delivery_services").filter((d) => d.available).length,
+      sales_orders: { total: so.length, open: so.filter((o) => ["sourcing", "in_progress"].includes(o.status)).length },
+      bookings: this.t("labour_bookings").length
+    };
+  };
+
+  /* ---------------- fulfilment options ---------------- */
+  proto._deliveryFor = function (product, channel) {
+    const ct = product.commerce_type || "materials", all = this.t("delivery_services").filter((d) => d.available);
+    if (channel && ["pos_local", "trade_counter"].includes(channel.kind)) return [];
+    if (product.instant || ct === "digital") return all.filter((d) => d.service_type === "digital");
+    if (product.cold_chain || ct === "food") return all.filter((d) => d.cold_chain && ["cold_chain", "food"].includes(d.service_type));
+    if (ct === "labour") return all.filter((d) => d.service_type === "labour_visit");
+    return all.filter((d) => ["parcel", "same_day", "pallet", "freight"].includes(d.service_type));
+  };
+
+  proto.fulfilmentOptions = function (productId, qty, channelId, requiredBy, lat, lon) {
+    const product = this.product(productId);
+    if (!product) throw new Error("Unknown product");
+    qty = Number(qty === undefined || qty === null || qty === "" ? 1 : qty);
+    if (!(qty > 0)) throw new Error("qty must be greater than zero");
+    const channel = channelId ? this.t("channels").find((c) => Number(c.id) === Number(channelId)) || null : null;
+    const ct = product.commerce_type || "materials";
+    lat = lat !== null && lat !== undefined && lat !== "" ? Number(lat) : 53.4808;
+    lon = lon !== null && lon !== undefined && lon !== "" ? Number(lon) : -2.2426;
+    const today = U.todayUTC();
+    const due = U.parseDate(requiredBy);
+    const daysAvail = due ? Math.round((due - today) / 86400000) : null;
+    const options = [];
+    const add = (o) => { if (o.eligible === undefined) o.eligible = true; if (o.excluded_reason === undefined) o.excluded_reason = null; options.push(o); };
+
+    if (!["labour", "transport"].includes(ct) && !product.instant) {
+      const pickup = !!(channel && ["pos_local", "trade_counter"].includes(channel.kind));
+      for (const i of this.t("inventory").filter((x) => Number(x.product_id) === Number(product.id))) {
+        const available = U.num(i.on_hand) - U.num(i.reserved);
+        const eligible = available >= qty;
+        const reason = eligible ? null : "Insufficient stock (" + U.num(available) + " available)";
+        const dsList = eligible ? this._deliveryFor(product, channel) : [];
+        let delCost = 0, eta = 0, delName = pickup ? "Customer collection" : "Local delivery", co2 = 0;
+        if (!pickup && dsList.length) {
+          const dist = 15.0;
+          const ds = dsList.slice().sort((a, b) => (U.num(a.base_cost) + U.num(a.per_km) * dist) - (U.num(b.base_cost) + U.num(b.per_km) * dist))[0];
+          delCost = U.rnd(U.num(ds.base_cost) + U.num(ds.per_km) * dist, 2); eta = U.num(ds.speed_days); delName = ds.name;
+          co2 = product.instant || ds.service_type === "digital" ? 0 : U.rnd(0.55 * dist, 2);
+        }
+        const cogs = U.rnd(qty * U.num(i.unit_cost), 2);
+        const fees = product.instant ? 0 : U.rnd(Math.max(2.5, cogs * 0.02), 2);
+        const total = U.rnd(cogs + fees + delCost, 2);
+        add({ id: "stock-" + i.id, source: "stock", title: "Ship from " + i.warehouse, provider: i.warehouse, subtitle: delName, unit_price: U.rnd(total / qty, 2), goods_cost: cogs, delivery_cost: delCost, fees, total_cost: total, eta_days: eta, eligible, excluded_reason: reason, rating: 4.6, risk: 0.04, sustainability: 0.6, co2_kg: co2, badges: ["In stock"].concat(pickup ? ["Collection"] : [delName]), detail: { warehouse: i.warehouse, inventory_id: i.id, delivery_service: delName, stock_available: U.rnd(available, 2) } });
+      }
+    }
+
+    const cands = this.candidateSet(product, qty, requiredBy || null, lat, lon, 0, false, null);
+    const supC = cands.filter((c) => c.source === "supplier").slice().sort((a, b) => (a.excluded_reason ? 1 : 0) - (b.excluded_reason ? 1 : 0) || a.landed.total - b.landed.total);
+    for (const c of supC.slice(0, 3)) {
+      const landed = c.landed, eligible = !c.excluded_reason;
+      add({ id: "supplier-" + c.offer_id, source: "supplier", title: "Order from " + c.supplier.name, provider: c.supplier.name, subtitle: "Purchase order · ETA " + c.eta_days + "d", unit_price: U.rnd(landed.landed_unit, 2), goods_cost: landed.goods, delivery_cost: landed.delivery, fees: U.rnd(landed.total - landed.goods - landed.delivery, 2), total_cost: landed.total, eta_days: c.eta_days, eligible, excluded_reason: c.excluded_reason || null, rating: U.num(c.supplier.rating, 4.3), risk: U.num(c.supplier.risk_score, 0.1), sustainability: U.num(c.supplier.sustainability, 0.5), co2_kg: U.co2(c.distance_km || 15, "Van"), badges: ["Supplier"].concat(c.offer.cold_chain ? ["Cold chain"] : []), detail: { supplier_id: c.supplier_id, offer_id: c.offer_id, landed, eta_days: c.eta_days, match: c.match_level } });
+      if (eligible && ["retail", "materials", "food"].includes(ct) && !product.instant) {
+        if (product.cold_chain && !c.offer.cold_chain) continue;
+        const dsFee = 3.5;
+        add({ id: "dropship-" + c.offer_id, source: "dropship", title: "Dropship direct from " + c.supplier.name, provider: c.supplier.name, subtitle: "Supplier ships straight to the customer", unit_price: U.rnd((landed.total + dsFee) / qty, 2), goods_cost: landed.goods, delivery_cost: U.rnd(landed.delivery + dsFee, 2), fees: U.rnd(landed.total - landed.goods - landed.delivery, 2), total_cost: U.rnd(landed.total + dsFee, 2), eta_days: c.eta_days + 1, eligible: true, excluded_reason: null, rating: U.num(c.supplier.rating, 4.3), risk: U.rnd(Math.min(1, U.num(c.supplier.risk_score, 0.1) + 0.04), 2), sustainability: U.num(c.supplier.sustainability, 0.5), co2_kg: U.co2(c.distance_km || 15, "Van"), badges: ["Dropship"], detail: { supplier_id: c.supplier_id, offer_id: c.offer_id, dropship_fee: dsFee } });
+      }
+    }
+    for (const c of cands.filter((x) => x.source === "marketplace")) {
+      const m = c.meta || {}; const price = U.num(m.price !== undefined ? m.price : c.offer.unit_price), shipping = U.num(m.shipping_cost);
+      const total = U.rnd(price * qty + shipping, 2), rating = U.num(m.rating, 4.4);
+      add({ id: "market-" + c.source_id, source: "marketplace", title: "Buy from " + m.marketplace + " — " + m.seller, provider: m.marketplace, subtitle: (m.title || product.name) + " · " + U.num(m.delivery_days) + "d delivery", unit_price: U.rnd(total / qty, 2), goods_cost: U.rnd(price * qty, 2), delivery_cost: shipping, fees: 0, total_cost: total, eta_days: U.num(m.delivery_days), eligible: !c.excluded_reason, excluded_reason: c.excluded_reason || null, rating, risk: U.rnd(Math.max(0.04, (5 - rating) * 0.06), 2), sustainability: 0.42, co2_kg: product.instant ? 0 : 0.66, badges: ["Marketplace"].concat(m.fast ? ["Fast"] : []).concat(m.cold_chain ? ["Cold chain"] : []), detail: { marketplace: m.marketplace, seller: m.seller, marketplace_offer_id: c.source_id, rating: m.rating, reviews: m.reviews, supplier_id: c.supplier_id } });
+    }
+    if (product.instant || ct === "digital") {
+      const dig = supC.filter((c) => !c.excluded_reason).slice(0, 1);
+      for (const c of dig) {
+        const total = U.rnd(c.landed.total, 2);
+        add({ id: "digital-" + c.offer_id, source: "digital", title: "Instant digital delivery", provider: c.supplier.name, subtitle: "Licence / download delivered immediately — no shipping", unit_price: U.rnd(total / qty, 2), goods_cost: c.landed.goods, delivery_cost: 0, fees: U.rnd(total - c.landed.goods, 2), total_cost: total, eta_days: 0, eligible: true, excluded_reason: null, rating: U.num(c.supplier.rating, 4.6), risk: 0.03, sustainability: 0.8, co2_kg: 0, badges: ["Digital", "Instant"], detail: { supplier_id: c.supplier_id, offer_id: c.offer_id, licence: true } });
+      }
+    }
+    for (const c of cands.filter((x) => x.source === "worker")) {
+      const w = c.meta || {}; const landed = c.landed, rating = U.num(w.rating, 4.5);
+      add({ id: "labour-" + c.source_id, source: "labour", title: w.name + " — " + w.trade, provider: w.name, subtitle: "★ " + rating.toFixed(1) + " · " + U.num(w.completed_jobs) + " jobs · " + w.city + " · £" + U.num(w.day_rate).toFixed(2) + "/day", unit_price: U.rnd(landed.landed_unit, 2), goods_cost: landed.goods, delivery_cost: landed.delivery, fees: U.rnd(landed.total - landed.goods - landed.delivery, 2), total_cost: landed.total, eta_days: c.eta_days, eligible: !c.excluded_reason, excluded_reason: c.excluded_reason || null, rating, risk: U.rnd(Math.max(0.05, (5 - rating) * 0.06), 2), sustainability: 0.55, co2_kg: U.rnd(0.55 * (c.distance_km || 0), 1), badges: ["Labour"].concat((w.certifications || []).slice(0, 2)), detail: { worker_id: c.source_id, skills: w.skills || [], certifications: w.certifications || [], day_rate: w.day_rate, trade: w.trade } });
+    }
+    for (const c of cands.filter((x) => x.source === "delivery")) {
+      const ds = c.meta || {}; const landed = c.landed;
+      add({ id: "transport-" + c.source_id, source: "transport", title: ds.name || "Delivery service", provider: ds.carrier || ds.name, subtitle: String(ds.service_type || "").replace(/_/g, " ").replace(/\b\w/g, (m) => m.toUpperCase()) + " · ETA " + c.eta_days + "d · up to " + U.num(ds.capacity_kg) + " kg", unit_price: U.rnd(landed.landed_unit, 2), goods_cost: landed.goods, delivery_cost: 0, fees: U.rnd(landed.total - landed.goods, 2), total_cost: landed.total, eta_days: c.eta_days, eligible: !c.excluded_reason, excluded_reason: c.excluded_reason || null, rating: 4.5, risk: 0.1, sustainability: 0.55, co2_kg: U.rnd(U.num(ds.co2_per_km, 0.3) * 15, 1), badges: ["Delivery service"].concat(ds.cold_chain ? ["Cold chain"] : []), detail: { delivery_service_id: c.source_id, carrier: ds.carrier, service_type: ds.service_type } });
+    }
+
+    // scoring
+    const FW = { cost: 0.45, speed: 0.20, quality: 0.20, risk: 0.10, sustainability: 0.05 };
+    const eligibleOpts = options.filter((o) => o.eligible), ineligible = options.filter((o) => !o.eligible);
+    if (eligibleOpts.length) {
+      const costs = eligibleOpts.filter((o) => o.total_cost > 0).map((o) => o.total_cost);
+      const minCost = costs.length ? Math.min(...costs) : 1.0;
+      const minEta = Math.min(...eligibleOpts.map((o) => U.num(o.eta_days)));
+      for (const o of eligibleOpts) {
+        const cost = U.num(o.total_cost);
+        const costS = cost > 0 ? minCost / cost : 1.0;
+        const eta = U.num(o.eta_days);
+        let speed;
+        if (daysAvail !== null && daysAvail !== undefined) speed = eta <= daysAvail ? 1.0 : Math.max(0, 1 - (eta - daysAvail) / Math.max(daysAvail, 1));
+        else speed = (minEta + 1) / (eta + 1);
+        const comp = { cost: costS, speed, quality: U.num(o.rating, 4.3) / 5, risk: Math.max(0, 1 - U.num(o.risk, 0.1)), sustainability: U.num(o.sustainability, 0.5) };
+        o.score_components = {}; Object.keys(comp).forEach((k) => { o.score_components[k] = U.rnd(comp[k], 4); });
+        let sc = 0; Object.keys(FW).forEach((k) => { sc += FW[k] * comp[k]; });
+        o.score = U.rnd(sc, 4);
+      }
+      eligibleOpts.sort((a, b) => b.score - a.score);
+    }
+    const scored = eligibleOpts.concat(ineligible);
+    const rec = eligibleOpts[0] || null;
+    if (rec) rec.recommended = true;
+    return { product, qty, channel, required_by: requiredBy || null, generated_at: U.nowISO(), days_available: daysAvail, options: scored, eligible_count: eligibleOpts.length, recommended: rec, channel_fee_pct: channel ? U.num(channel.fee_pct) : null };
+  };
+
+  /* ---------------- sales orders ---------------- */
+  proto._nextSo = function () {
+    const year = new Date().getFullYear(); let mx = 0;
+    this.t("sales_orders").forEach((o) => { const m = String(o.code || "").match(new RegExp("^SO-" + year + "-(\\d+)$")); if (m) mx = Math.max(mx, Number(m[1])); });
+    return "SO-" + year + "-" + String(mx + 1).padStart(4, "0");
+  };
+
+  proto._soItemView = function (it) {
+    const p = this.product(it.product_id) || {};
+    const opt = U.jl(it.option, {});
+    const margin = it.cost !== null && it.cost !== undefined ? U.rnd(U.num(it.unit_price) * U.num(it.qty) - U.num(it.cost), 2) : null;
+    return Object.assign({}, it, { product_name: p.name, unit: p.unit, commerce_type: p.commerce_type || "materials", option: opt, margin });
+  };
+
+  proto.salesOrderDetail = function (orderId) {
+    const o = this.t("sales_orders").find((x) => Number(x.id) === Number(orderId));
+    if (!o) return null;
+    const ch = this.t("channels").find((c) => Number(c.id) === Number(o.channel_id)) || {};
+    const items = this.t("sales_order_items").filter((i) => Number(i.sales_order_id) === Number(o.id)).sort((a, b) => a.id - b.id).map((raw) => {
+      const p = this.product(raw.product_id) || {};
+      const it = this._soItemView(raw);
+      if (raw.status === "sourcing") {
+        if (!it.option || !Object.keys(it.option).length) {
+          try {
+            const fo = this.fulfilmentOptions(p.id, U.num(raw.qty), ch.id);
+            const rec = fo.recommended;
+            if (rec) { const snap = {}; ["id", "source", "title", "provider", "subtitle", "total_cost", "eta_days", "badges", "score", "detail"].forEach((k) => { if (rec[k] !== undefined) snap[k] = rec[k]; }); it.option = snap; raw.option = JSON.stringify(snap); }
+          } catch (e) {}
+        }
+        it.preview = it.option && Object.keys(it.option).length ? it.option : null;
+      }
+      return it;
+    });
+    return Object.assign({}, o, { plan: U.jl(o.plan, {}), channel_name: ch.name, channel_kind: ch.kind, fee_pct: ch.fee_pct, items, item_count: items.length });
+  };
+
+  proto.listSalesOrders = function () {
+    return this.t("sales_orders").map((so) => {
+      const ch = this.t("channels").find((c) => Number(c.id) === Number(so.channel_id)) || {};
+      const count = this.t("sales_order_items").filter((i) => Number(i.sales_order_id) === Number(so.id)).length;
+      return Object.assign({}, so, { channel_name: ch.name, channel_kind: ch.kind, fee_pct: ch.fee_pct, item_count: count });
+    }).sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)) || b.id - a.id);
+  };
+
+  proto.createSalesOrder = function (body) {
+    const channel = body.channel_id ? this.t("channels").find((c) => Number(c.id) === Number(body.channel_id)) : null;
+    if (!channel) throw new Error("A valid channel_id is required");
+    const itemsIn = body.items || [];
+    if (!itemsIn.length) throw new Error("At least one item is required");
+    const customer = String(body.customer_name || "Walk-in customer").trim() || "Walk-in customer";
+    const ctype = body.customer_type || "consumer";
+    const priority = body.priority || "medium";
+    const prepared = []; let subtotal = 0;
+    for (const it of itemsIn) {
+      const product = this.product(it.product_id);
+      if (!product) throw new Error("Unknown product " + it.product_id);
+      const qty = Number(it.qty);
+      if (!(qty > 0)) throw new Error("Each item needs a qty greater than zero");
+      let unit = it.unit_price;
+      if (unit === null || unit === undefined || unit === "") unit = product.sale_price;
+      if (unit === null || unit === undefined || unit === "" || !(Number(unit) > 0)) throw new Error("A unit price is required for " + product.name);
+      unit = U.rnd(Number(unit), 2);
+      subtotal += unit * qty;
+      prepared.push({ product, qty, unit, reqBy: it.required_by || body.required_by || null });
+    }
+    const feePct = U.num(channel.fee_pct);
+    subtotal = U.rnd(subtotal, 2); const fee = U.rnd(subtotal * feePct, 2);
+    const code = this._nextSo();
+    const soId = this.nextId("sales_orders");
+    this.t("sales_orders").push({ id: soId, code, channel_id: channel.id, customer_name: customer, customer_type: ctype, status: "sourcing", priority, subtotal, channel_fee: fee, total_cost: 0, margin: U.rnd(subtotal - fee, 2), note: String(body.note || "").trim() || null, plan: "{}", created_at: U.nowISO(), fulfilled_at: null });
+    for (const prep of prepared) {
+      let rec = null;
+      try { const fo = this.fulfilmentOptions(prep.product.id, prep.qty, channel.id, prep.reqBy); rec = fo.recommended; } catch (e) { rec = null; }
+      const snap = {};
+      if (rec) ["id", "source", "title", "provider", "subtitle", "unit_price", "total_cost", "eta_days", "badges", "detail", "score"].forEach((k) => { if (rec[k] !== undefined) snap[k] = rec[k]; });
+      this.t("sales_order_items").push({ id: this.nextId("sales_order_items"), sales_order_id: soId, product_id: prep.product.id, qty: prep.qty, unit_price: prep.unit, status: "sourcing", option_source: rec ? rec.source : null, option_title: rec ? rec.title : null, cost: rec ? rec.total_cost : null, option: JSON.stringify(snap), ref: null, created_at: U.nowISO() });
+    }
+    this.event("SalesOrderCreated", "sales_order", soId, code + " created on " + channel.name + " for " + customer + " — " + prepared.length + " item(s), " + U.gbp(subtotal) + ".", "info");
+    this.audit("sales", "sales_order.create", "sales_order", soId, code);
+    return this.salesOrderDetail(soId);
+  };
+
+  proto._createSalesShipment = function (so, product, opt, mode, origin, carrier, etaDays, digital, etaOverride, qty) {
+    const eta = etaOverride || addDaysStr(U.num(etaDays));
+    const distance = digital ? 0 : 14.0;
+    const weight = digital ? 0 : Math.max(0.5, U.rnd(U.num(qty || 1) * 3, 1));
+    const co2 = digital ? 0 : U.rnd(distance * (mode === "Pallet freight" ? 0.95 : 0.55), 2);
+    const tracking = (digital ? "DIG-" : "SO-") + String(so.id).padStart(4, "0") + "-" + (100 + Math.floor(Math.random() * 900));
+    const id = this.nextId("shipments");
+    this.t("shipments").push({ id, tracking_no: tracking, order_id: null, supplier_id: null, project_id: null, carrier, mode, origin, destination: so.customer_name, status: digital ? "delivered" : "scheduled", distance_km: distance, weight_kg: weight, cost: U.rnd(U.num(opt.delivery_cost)), co2_kg: co2, progress: digital ? 1 : 0, eta, delay_reason: null, created_at: U.nowISO() });
+    return this.t("shipments").find((s) => s.id === id);
+  };
+
+  proto._executeFulfilment = function (so, it, product, channel, opt) {
+    const now = U.nowISO(); const source = opt.source; const detail = opt.detail || {};
+    const qty = U.num(it.qty); let cost = U.rnd(U.num(opt.total_cost));
+    const snapObj = {}; ["id", "source", "title", "provider", "subtitle", "unit_price", "total_cost", "eta_days", "badges", "detail", "score", "score_components"].forEach((k) => { if (opt[k] !== undefined) snapObj[k] = opt[k]; });
+    const snap = JSON.stringify(snapObj);
+    let ref = "", status = "fulfilled", etaDate = null;
+    if (source === "stock") {
+      const inv = this.t("inventory").filter((i) => Number(i.product_id) === Number(product.id) && (U.num(i.on_hand) - U.num(i.reserved)) >= qty).sort((a, b) => (String(b.warehouse).startsWith("Central") || String(b.warehouse).startsWith("Shop") ? 1 : 0) - (String(a.warehouse).startsWith("Central") || String(a.warehouse).startsWith("Shop") ? 1 : 0) || a.id - b.id)[0];
+      if (!inv) return { item_id: it.id, ok: false, message: "Stock no longer available — re-quote and try again", cost: 0, status: "sourcing" };
+      inv.on_hand = U.num(inv.on_hand) - qty; inv.updated_at = now;
+      this.t("stock_movements").push({ id: this.nextId("stock_movements"), inventory_id: inv.id, type: "out", qty, reference: so.code, reason: "Sales order " + so.code + " (" + (channel.name || "") + ")", created_at: now });
+      const pickup = ["pos_local", "trade_counter"].includes(channel.kind);
+      if (pickup) { status = "fulfilled"; ref = "Collected in store"; }
+      else {
+        const mode = qty >= 8 ? "Pallet freight" : "Van";
+        const ship = this._createSalesShipment(so, product, opt, mode, inv.warehouse, String(inv.warehouse).split("—")[0].trim() + " van", U.num(opt.eta_days), false, null, qty);
+        status = "scheduled"; ref = ship.tracking_no; etaDate = ship.eta;
+      }
+      cost = U.rnd(U.num(opt.total_cost));
+    } else if (["supplier", "dropship"].includes(source)) {
+      const sup = this.supplierRow(detail.supplier_id);
+      const offer = this.t("offers").find((o) => Number(o.id) === Number(detail.offer_id));
+      if (!sup || !offer) return { item_id: it.id, ok: false, message: "Supplier offer unavailable", cost: 0, status: "sourcing" };
+      const landed = U.landedCost(offer, sup, qty, null);
+      const extra = source === "dropship" ? 3.5 : 0;
+      const total = U.rnd(landed.total + extra, 2);
+      const breakdown = Object.assign({}, landed, { dropship_fee: extra, total });
+      const pol = U.evaluatePolicy(total, sup, "EXACT", this.policyMap(), this.todaySpend());
+      if (pol.decision === "BLOCKED") return { item_id: it.id, ok: false, message: "Blocked by policy: " + pol.reasons.join("; "), cost: 0, status: "sourcing" };
+      const po = this.nextPo(), ste = pol.decision === "AUTO_APPROVED" ? "approved" : "pending_approval";
+      const eta = addDaysStr(U.num(breakdown.eta_days));
+      const orderId = this.nextId("orders");
+      this.t("orders").push({ id: orderId, po_number: po, rfq_id: null, bid_id: null, requirement_id: null, project_id: null, supplier_id: sup.id, product_id: product.id, qty, unit_price: offer.unit_price, landed_cost: total, landed_breakdown: JSON.stringify(breakdown), match_level: "EXACT", status: ste, approval_required: ste === "pending_approval" ? 1 : 0, approved_by: ste === "approved" ? "policy: auto-approved" : null, created_at: now, eta, received_at: null, notes: (source === "dropship" ? "Dropship" : "Sales order") + " for " + so.code + " — " + (channel.name || "") });
+      if (ste === "approved") {
+        const mode = qty >= 8 ? "Pallet freight" : "Van";
+        const ship = this._createSalesShipment(so, product, opt, mode, sup.city, String(sup.name).split(" ")[0] + " Fleet", U.num(breakdown.eta_days), false, null, qty);
+        status = "ordered"; ref = po; etaDate = ship.eta;
+      } else {
+        this.t("approvals").push({ id: this.nextId("approvals"), order_id: orderId, reason: pol.reasons.join("; "), status: "pending", requested_by: "Sales fulfilment agent", decided_by: null, decided_at: null, notes: null, created_at: now });
+        status = "awaiting_approval"; ref = po;
+      }
+      cost = total;
+    } else if (source === "marketplace") {
+      const mo = this.t("marketplace_offers").find((m) => Number(m.id) === Number(detail.marketplace_offer_id));
+      if (!mo) return { item_id: it.id, ok: false, message: "Marketplace listing unavailable", cost: 0, status: "sourcing" };
+      const sid = detail.supplier_id || CONNECTOR_MAP[mo.marketplace] || null;
+      const po = this.nextPo(), eta = addDaysStr(U.num(mo.delivery_days));
+      const orderId = this.nextId("orders");
+      this.t("orders").push({ id: orderId, po_number: po, rfq_id: null, bid_id: null, requirement_id: null, project_id: null, supplier_id: sid, product_id: product.id, qty, unit_price: mo.price, landed_cost: cost, landed_breakdown: JSON.stringify({ goods: U.rnd(U.num(mo.price) * qty), delivery: U.num(mo.shipping_cost), total: cost, eta_days: U.num(mo.delivery_days), source: "marketplace", marketplace: mo.marketplace }), match_level: "EXACT", status: "approved", approval_required: 0, approved_by: "sales: marketplace purchase", created_at: now, eta, received_at: null, notes: "Marketplace order for " + so.code + " — " + mo.marketplace + " (" + mo.seller + ")" });
+      const ship = this._createSalesShipment(so, product, opt, "Parcel", mo.marketplace, mo.marketplace + " Logistics", U.num(mo.delivery_days), false, null, qty);
+      status = "ordered"; ref = po + " · " + ship.tracking_no; etaDate = ship.eta;
+    } else if (source === "digital") {
+      const supplierId = detail.supplier_id, offerId = detail.offer_id; const refs = [];
+      if (offerId) {
+        const po = this.nextPo(); const oid = this.nextId("orders");
+        this.t("orders").push({ id: oid, po_number: po, rfq_id: null, bid_id: null, requirement_id: null, project_id: null, supplier_id: supplierId, product_id: product.id, qty, unit_price: U.rnd(cost / qty, 2), landed_cost: cost, landed_breakdown: JSON.stringify({ goods: cost, delivery: 0, total: cost, eta_days: 0, source: "digital" }), match_level: "EXACT", status: "approved", approval_required: 0, approved_by: "policy: instant digital", created_at: now, eta: todayStr(), received_at: null, notes: "Digital licence for " + so.code + " — instant delivery" });
+        refs.push(po);
+      }
+      const ship = this._createSalesShipment(so, product, opt, "Digital", opt.provider || "Digital delivery", "Digital delivery", 0, true, null, qty);
+      refs.push(ship.tracking_no);
+      status = "fulfilled"; ref = refs.join(" · "); etaDate = todayStr();
+    } else if (source === "labour") {
+      const wid = detail.worker_id; const w = this.t("workers").find((x) => Number(x.id) === Number(wid));
+      if (!w || !w.available) return { item_id: it.id, ok: false, message: "Worker is no longer available", cost: 0, status: "sourcing" };
+      const days = qty, bdate = addDaysStr(1);
+      const bid = this.nextId("labour_bookings");
+      this.t("labour_bookings").push({ id: bid, worker_id: wid, sales_order_id: so.id, task: product.name + " — " + so.code, booking_date: bdate, days, day_rate: U.num(detail.day_rate || w.day_rate), total: cost, status: "confirmed", created_at: now });
+      w.available = 0;
+      const ship = this._createSalesShipment(so, product, opt, "Labour visit", w.city, w.name, 1, false, bdate, qty);
+      status = "booked"; ref = "Booking #" + bid + " · " + ship.tracking_no; etaDate = bdate;
+      this.event("WorkerBooked", "worker", wid, w.name + " booked for " + days + " day(s) on " + so.code + " (" + bdate + ").", "info");
+    } else if (source === "transport") {
+      const ds = this.t("delivery_services").find((d) => Number(d.id) === Number(detail.delivery_service_id));
+      if (!ds) return { item_id: it.id, ok: false, message: "Delivery service unavailable", cost: 0, status: "sourcing" };
+      const ship = this._createSalesShipment(so, product, opt, ds.service_type === "pallet" ? "Pallet freight" : "Van", "Central Yard — Manchester", ds.carrier, U.num(ds.speed_days), false, null, qty);
+      status = "scheduled"; ref = ship.tracking_no; etaDate = ship.eta;
+    } else return { item_id: it.id, ok: false, message: "Unsupported fulfilment source", cost: 0, status: "sourcing" };
+    const row = this.t("sales_order_items").find((x) => Number(x.id) === Number(it.id));
+    if (row) Object.assign(row, { status, option_source: source, option_title: opt.title, cost: U.rnd(cost), option: snap, ref });
+    return { item_id: it.id, ok: true, status, source, title: opt.title, cost: U.rnd(cost), ref, eta: etaDate };
+  };
+
+  proto.fulfilSalesOrder = function (orderId, body) {
+    body = body || {};
+    const so = this.t("sales_orders").find((x) => Number(x.id) === Number(orderId));
+    if (!so) throw new Error("Unknown sales order");
+    if (["fulfilled", "cancelled"].includes(so.status)) return { ok: false, message: "Sales order is already " + so.status };
+    const channel = this.t("channels").find((c) => Number(c.id) === Number(so.channel_id)) || {};
+    const choices = body.choices || {};
+    const items = this.t("sales_order_items").filter((i) => Number(i.sales_order_id) === Number(orderId)).sort((a, b) => a.id - b.id);
+    const results = []; let totalCost = 0, awaiting = 0, unresolved = 0;
+    for (const it of items) {
+      if (["fulfilled", "ordered", "awaiting_approval", "booked", "scheduled"].includes(it.status)) { totalCost += U.num(it.cost); continue; }
+      const product = this.product(it.product_id);
+      const fo = this.fulfilmentOptions(product.id, U.num(it.qty), channel.id);
+      const eligible = fo.options.filter((o) => o.eligible);
+      let chosen = null;
+      const want = choices[String(it.id)] || choices[it.id];
+      if (want) chosen = eligible.find((o) => o.id === want || o.source === want) || null;
+      if (!chosen) chosen = fo.recommended;
+      if (!chosen) { unresolved += 1; results.push({ item_id: it.id, ok: false, message: "No eligible fulfilment option for this quantity — split the order or restock" }); continue; }
+      const res = this._executeFulfilment(so, it, product, channel, chosen);
+      results.push(res);
+      if (!res.ok) { unresolved += 1; continue; }
+      totalCost += U.num(res.cost);
+      if (res.status === "awaiting_approval") awaiting += 1;
+    }
+    const status = (awaiting || unresolved) ? "in_progress" : "fulfilled";
+    const margin = U.rnd(U.num(so.subtotal) - U.num(so.channel_fee) - U.rnd(totalCost, 2), 2);
+    Object.assign(so, { status, total_cost: U.rnd(totalCost, 2), margin, fulfilled_at: status === "fulfilled" ? U.nowISO() : null, plan: JSON.stringify({ results }) });
+    this.event(status === "fulfilled" ? "SalesOrderFulfilled" : "SalesOrderInProgress", "sales_order", so.id, so.code + (status === "fulfilled" ? " fulfilled" : " part-fulfilled — awaiting approval") + " · cost " + U.gbp(totalCost) + " · margin " + U.gbp(margin) + ".", status === "fulfilled" ? "success" : "warning");
+    this.audit("sales", "sales_order.fulfil", "sales_order", so.id, status);
+    const out = this.salesOrderDetail(so.id); out.results = results; out.ok = true;
+    return out;
+  };
+
+  /* ---------------- workers ---------------- */
+  proto.bookWorker = function (workerId, body) {
+    body = body || {};
+    const w = this.t("workers").find((x) => Number(x.id) === Number(workerId));
+    if (!w) throw new Error("Unknown worker");
+    if (!w.available) return { ok: false, message: w.name + " is currently booked" };
+    const task = String(body.task || "General labour booking").trim() || "General labour booking";
+    const rawDays = body.days;
+    const days = rawDays !== undefined && rawDays !== null && rawDays !== "" ? Number(rawDays) : 1;
+    if (!Number.isFinite(days)) throw new Error("days must be numeric");
+    if (days <= 0) throw new Error("days must be greater than zero");
+    const bdate = body.booking_date || addDaysStr(1);
+    const dayRate = U.num(w.day_rate), total = U.rnd(dayRate * days, 2);
+    const bid = this.nextId("labour_bookings");
+    this.t("labour_bookings").push({ id: bid, worker_id: w.id, sales_order_id: body.sales_order_id || null, task, booking_date: bdate, days, day_rate: dayRate, total, status: "confirmed", created_at: U.nowISO() });
+    w.available = 0;
+    this.event("WorkerBooked", "worker", w.id, w.name + " booked for " + days + " day(s) — " + task + " (" + bdate + ").", "info");
+    this.audit("labour", "worker.book", "worker", w.id, task);
+    const booking = this.listLabourBookings().find((b) => b.id === bid);
+    const worker = this.listWorkers().find((x) => x.id === w.id);
+    return { ok: true, booking, worker };
+  };
+
+  proto.releaseWorker = function (workerId) {
+    const w = this.t("workers").find((x) => Number(x.id) === Number(workerId));
+    if (!w) throw new Error("Unknown worker");
+    w.available = 1;
+    this.t("labour_bookings").forEach((b) => { if (Number(b.worker_id) === Number(w.id) && b.status === "confirmed") b.status = "completed"; });
+    this.event("WorkerReleased", "worker", w.id, w.name + " is available again.", "info");
+    this.audit("labour", "worker.release", "worker", w.id, "");
+    return { ok: true, worker: this.listWorkers().find((x) => x.id === w.id) };
+  };
+
+  /* ---------------- route wrappers ---------------- */
+  const origGet = proto.get, origPost = proto.post;
+  proto.get = async function (path, query) {
+    const u = path.replace(/^\/api\//, "").split("?")[0].split("/").filter(Boolean);
+    const q = query || {};
+    if (u[0] === "channels") return { ok: true, data: this.listChannels() };
+    if (u[0] === "marketplace-offers") return { ok: true, data: this.listMarketplaceOffers(q.product_id ? Number(q.product_id) : null) };
+    if (u[0] === "workers" && u.length === 1) return { ok: true, data: this.listWorkers() };
+    if (u[0] === "labour-bookings") return { ok: true, data: this.listLabourBookings() };
+    if (u[0] === "delivery-services") return { ok: true, data: this.listDeliveryServices() };
+    if (u[0] === "commerce" && u[1] === "summary") return { ok: true, data: this.commerceSummary() };
+    if (u[0] === "fulfilment" && u[1] === "options") {
+      if (q.product_id === undefined) throw new Error("product_id is required");
+      return { ok: true, data: this.fulfilmentOptions(Number(q.product_id), Number(q.qty || 1), q.channel_id ? Number(q.channel_id) : null, q.required_by || null, q.lat, q.lon) };
+    }
+    if (u[0] === "sales-orders" && u.length === 1) return { ok: true, data: this.listSalesOrders() };
+    if (u[0] === "sales-orders" && u.length === 2) { const d = this.salesOrderDetail(Number(u[1])); if (!d) throw new Error("Sales order not found"); return { ok: true, data: d }; }
+    return origGet.call(this, path, query);
+  };
+  proto.post = async function (path, body) {
+    const u = path.replace(/^\/api\//, "").split("?")[0].split("/").filter(Boolean);
+    const b = body || {};
+    if (u[0] === "sales-orders" && u.length === 1) return this.createSalesOrder(b);
+    if (u[0] === "sales-orders" && u[2] === "fulfil") return this.fulfilSalesOrder(Number(u[1]), b);
+    if (u[0] === "workers" && u[2] === "book") return this.bookWorker(Number(u[1]), b);
+    if (u[0] === "workers" && u[2] === "release") return this.releaseWorker(Number(u[1]));
+    return origPost.call(this, path, body);
+  };
+})();

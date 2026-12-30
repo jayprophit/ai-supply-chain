@@ -1,0 +1,342 @@
+"""Seed data for all-commerce support: channels, marketplaces, food, digital,
+labour/services, transport services, sales orders and worker bookings."""
+from __future__ import annotations
+
+import json
+from datetime import timedelta
+
+from . import engines
+from .db import insert
+
+
+def _j(v):
+    return json.dumps(v)
+
+
+def _stamp(hours_ago):
+    return (engines.now_dt() - timedelta(hours=hours_ago)).isoformat()
+
+
+def _day(offset):
+    return (engines.now_dt() + timedelta(days=offset)).date().isoformat()
+
+
+def _supplier(sid, name, category, city, lat, lon, rating, on_time, quality, risk, preferred, lead, certs, sus, cap, since):
+    return dict(id=sid, name=name, category=category, city=city, region="", country="UK", lat=lat, lon=lon,
+                rating=rating, on_time_rate=on_time, quality_score=quality, risk_score=risk, preferred=preferred,
+                banned=0, lead_time_days=lead, delivery=1, pickup=1, certifications=_j(certs), sustainability=sus,
+                monthly_capacity_units=cap, contact=f"orders@{name.lower().replace(' ', '').replace('(', '').replace(')', '')[:18]}.example",
+                since=since)
+
+
+RETAIL_SUPPLIERS = [
+    _supplier(11, "ToolMart Trade & Retail", "Retail, tools & workwear", "Manchester", 53.4705, -2.2390,
+              4.4, 0.93, 0.90, 0.10, 1, 1, ["ISO 9001", "UKCA"], 0.50, 800, "2007"),
+    _supplier(12, "FreshFarm Foods", "Food & catering supply", "Manchester", 53.4550, -2.2200,
+              4.6, 0.94, 0.93, 0.10, 1, 1, ["BRCGS", "Cold Chain", "Food Hygiene"], 0.72, 1200, "2015"),
+    _supplier(13, "DigiSupply Licences", "Digital software & learning", "Online", 51.5074, -0.1278,
+              4.7, 0.99, 0.95, 0.06, 1, 0, ["ISO 27001"], 0.78, 9999, "2019"),
+    _supplier(14, "SwiftCourier Network", "Courier & delivery services", "Manchester", 53.4750, -2.2450,
+              4.5, 0.93, 0.90, 0.12, 1, 0, ["ISO 9001", "FORS"], 0.55, 400, "2013"),
+    _supplier(15, "CraftTemp Labour Agency", "Labour & trades staffing", "Manchester", 53.4750, -2.2300,
+              4.3, 0.90, 0.87, 0.16, 0, 1, ["REC", "CSCS Partner"], 0.50, 300, "2017"),
+]
+
+CONNECTOR_SUPPLIERS = [
+    _supplier(21, "Amazon (FBA)", "Marketplace connector", "Online", 51.5074, -0.1278, 4.6, 0.96, 0.90, 0.06, 0, 1,
+              ["Marketplace"], 0.42, 0, "1994"),
+    _supplier(22, "Amazon Fresh", "Marketplace connector", "Online", 51.5074, -0.1278, 4.5, 0.94, 0.90, 0.08, 0, 0,
+              ["Marketplace", "Cold Chain"], 0.45, 0, "2007"),
+    _supplier(23, "eBay", "Marketplace connector", "Online", 51.5074, -0.1278, 4.4, 0.87, 0.84, 0.12, 0, 2,
+              ["Marketplace"], 0.40, 0, "1995"),
+    _supplier(24, "Etsy", "Marketplace connector", "Online", 51.5074, -0.1278, 4.7, 0.93, 0.90, 0.07, 0, 2,
+              ["Marketplace"], 0.48, 0, "2005"),
+]
+
+COMMERCE_SUPPLIERS = RETAIL_SUPPLIERS + CONNECTOR_SUPPLIERS
+
+
+def _product(pid, sku, name, category, unit, brand, spec, certs, description, commerce_type="materials",
+             shelf_life_days=None, cold_chain=0, instant=0, service_skill=None, required_certs=None,
+             marketplace_ok=0, sale_price=None):
+    return dict(id=pid, sku=sku, name=name, category=category, unit=unit, brand=brand, spec=_j(spec),
+                certifications=_j(certs), description=description, substitutes_for="[]",
+                commerce_type=commerce_type, shelf_life_days=shelf_life_days, cold_chain=cold_chain,
+                instant=instant, service_skill=service_skill, required_certs=_j(required_certs or []),
+                marketplace_ok=marketplace_ok, sale_price=sale_price)
+
+
+COMMERCE_PRODUCTS = [
+    # ---------------- retail (local shop / online / marketplace) ----------------
+    _product(2001, "PWR-DRILL-18V", "Cordless Drill 18V (2×4Ah)", "Power tools", "unit", "ToolMart",
+             {"voltage": 18}, ["UKCA", "CE"], "Brushless 18V combi drill with two 4Ah batteries and charger.",
+             commerce_type="retail", marketplace_ok=1, sale_price=149.99),
+    _product(2002, "WRK-HIVIS-C2", "Hi-Vis Vest Class 2", "Workwear", "unit", "ToolMart",
+             {"size": "L"}, ["EN ISO 20471"], "Class 2 high-visibility waistcoat, yellow.",
+             commerce_type="retail", marketplace_ok=1, sale_price=12.50),
+    _product(2003, "WRK-GLOVES-CUT", "Cut-Resistant Safety Gloves (L)", "Workwear", "pair", "ToolMart",
+             {"level": "E"}, ["EN 388"], "Level E cut-resistant gloves, PU coated palm.",
+             commerce_type="retail", marketplace_ok=1, sale_price=11.99),
+    _product(2004, "PWR-BITS-20", "Hammer Drill Bit Set (20pc)", "Power tool accessories", "set", "ToolMart",
+             {"pieces": 20}, ["CE"], "Tungsten carbide masonry bit set, 20 pieces.",
+             commerce_type="retail", marketplace_ok=1, sale_price=24.99),
+    _product(2021, "WRK-KNEES-PRO", "Ergonomic Knee Pads Pro", "Workwear", "pair", "KneelEasy",
+             {"size": "universal"}, ["EN 14404"], "Gel knee pads — marketplace-only range, no local stock.",
+             commerce_type="retail", marketplace_ok=1, sale_price=29.99),
+    # ---------------- food (shelf life, cold chain) ----------------
+    _product(2005, "FOD-PLATTER-12", "Fresh Sandwich Platter (12pc)", "Catering", "platter", "FreshFarm",
+             {"serves": 12}, ["Food Hygiene"], "Assorted freshly made sandwiches — same-day chilled delivery.",
+             commerce_type="food", shelf_life_days=1, cold_chain=1, marketplace_ok=1, sale_price=36.00),
+    _product(2006, "FOD-COFFEE-1KG", "Arabica Coffee Beans 1kg", "Food", "bag", "FreshFarm",
+             {"weight_g": 1000}, ["Fairtrade"], "Medium roast 100% Arabica beans.",
+             commerce_type="food", shelf_life_days=120, marketplace_ok=1, sale_price=19.50),
+    _product(2007, "FOD-MILK-12L", "Semi-Skimmed Milk 12×1L", "Food", "pack", "FreshFarm",
+             {"volume_l": 12}, ["BRCGS"], "Fresh semi-skimmed milk, 12 one-litre cartons.",
+             commerce_type="food", shelf_life_days=5, cold_chain=1, marketplace_ok=1, sale_price=15.99),
+    _product(2008, "FOD-FRUIT-BOX", "Fresh Fruit Selection Box", "Food", "box", "FreshFarm",
+             {"serves": 10}, ["Food Hygiene"], "Seasonal fruit selection — chilled, same-day.",
+             commerce_type="food", shelf_life_days=3, cold_chain=1, marketplace_ok=1, sale_price=27.50),
+    # ---------------- digital (instant fulfilment) ----------------
+    _product(2009, "DIG-AUTOCAD-LT", "AutoCAD LT Annual Licence", "Software licence", "licence", "Autodesk",
+             {"term_months": 12}, ["Vendor licence"], "Annual subscription licence — delivered electronically.",
+             commerce_type="digital", instant=1, sale_price=229.00),
+    _product(2010, "DIG-SAFETY-SEAT", "Site Safety Induction (e-learning seat)", "Digital learning", "seat", "SafeSite",
+             {"duration_min": 45}, ["CPD"], "Online induction seat with certificate on completion.",
+             commerce_type="digital", instant=1, sale_price=18.00),
+    _product(2011, "DIG-CAD-HOUSING", "3D CAD Model Pack: Modular Housing", "Digital download", "download", "ModuForm",
+             {"files": 24}, ["Royalty-free licence"], "24 editable CAD models and drawings — instant download.",
+             commerce_type="digital", instant=1, marketplace_ok=1, sale_price=69.00),
+    # ---------------- labour & services (workers pool) ----------------
+    _product(2012, "LAB-GENERAL-DAY", "General Labourer — 8-hour day", "Labour & trades", "day", "CraftTemp",
+             {}, ["Right to work"], "Site labourer for general duties — 8 hours on site.",
+             commerce_type="labour", service_skill="general-labor", sale_price=195.00),
+    _product(2013, "LAB-BRICKLAYER-DAY", "CSCS Bricklayer — day", "Labour & trades", "day", "CraftTemp",
+             {}, ["CSCS"], "Qualified bricklayer with a CSCS card.",
+             commerce_type="labour", service_skill="bricklayer", required_certs=["CSCS"], sale_price=295.00),
+    _product(2014, "LAB-ELECTRICIAN-DAY", "Electrician (JIB Gold) — day", "Labour & trades", "day", "CraftTemp",
+             {}, ["JIB"], "JIB Gold electrician for installation and testing.",
+             commerce_type="labour", service_skill="electrician", required_certs=["JIB"], sale_price=385.00),
+    _product(2015, "LAB-DRIVER-DAY", "Delivery Driver (van provided) — day", "Labour & trades", "day", "CraftTemp",
+             {}, ["Driving Licence"], "Multi-drop delivery driver with a van.",
+             commerce_type="labour", service_skill="driver", required_certs=["Driving Licence"], sale_price=220.00),
+    _product(2016, "LAB-CHEF-DAY", "Event Chef — day", "Labour & catering", "day", "CraftTemp",
+             {}, ["Food Hygiene"], "Event chef for catering and hospitality.",
+             commerce_type="labour", service_skill="chef", required_certs=["Food Hygiene"], sale_price=320.00),
+    _product(2017, "LAB-CLEANER-DAY", "Site Cleaner — day", "Labour & trades", "day", "CraftTemp",
+             {}, ["COSHH"], "Site cleaning and welfare maintenance.",
+             commerce_type="labour", service_skill="cleaner", sale_price=180.00),
+    # ---------------- transport & delivery services ----------------
+    _product(2018, "TRN-COURIER-SAME", "Same-Day Courier Van (per job)", "Transport & delivery", "job", "SwiftCourier",
+             {"delivery_type": "same_day"}, ["FORS"], "Dedicated van for same-day collections and deliveries.",
+             commerce_type="transport", sale_price=45.00),
+    _product(2019, "TRN-PALLET-FRT", "Pallet Freight (per pallet)", "Transport & delivery", "job", "SwiftCourier",
+             {"delivery_type": "pallet"}, ["FORS"], "Next-day pallet freight across the UK.",
+             commerce_type="transport", sale_price=95.00),
+    _product(2020, "TRN-COLD-CHAIN", "Cold-Chain Delivery (per job)", "Transport & delivery", "job", "SwiftCourier",
+             {"delivery_type": "cold_chain"}, ["BRCGS"], "Temperature-controlled same-day delivery.",
+             commerce_type="transport", sale_price=55.00),
+]
+
+
+def _offer(supplier_id, product_id, unit_price, stock_qty, lead_time_days, delivery_cost, delivery_days,
+           quality_score, cold_chain=0, tax_rate=0.2):
+    return dict(supplier_id=supplier_id, product_id=product_id, unit_price=unit_price, currency="GBP",
+                stock_qty=stock_qty, min_order_qty=1, lead_time_days=lead_time_days, delivery_cost=delivery_cost,
+                delivery_days=delivery_days, tax_rate=tax_rate, duty_rate=0.0, insurance_rate=0.004,
+                handling_fee=0.0, discount_pct=0.0, discount_min_qty=0, quality_score=quality_score,
+                delivery_available=1, cold_chain=cold_chain, valid_until=_day(120))
+
+
+COMMERCE_OFFERS = [
+    # ToolMart Trade & Retail (local shop / trade counter)
+    _offer(11, 2001, 119.00, 40, 1, 5.0, 1, 0.90),
+    _offer(11, 2002, 8.50, 300, 1, 3.0, 1, 0.88),
+    _offer(11, 2003, 6.90, 250, 1, 3.0, 1, 0.89),
+    _offer(11, 2004, 18.00, 120, 1, 4.0, 1, 0.87),
+    _offer(11, 2007, 10.40, 80, 2, 5.0, 1, 0.85, cold_chain=0),   # excluded: cold-chain required
+    # FreshFarm Foods (cold chain capable)
+    _offer(12, 2005, 24.00, 60, 0, 6.0, 0, 0.92, cold_chain=1),
+    _offer(12, 2006, 14.50, 600, 1, 5.0, 1, 0.93),
+    _offer(12, 2007, 11.20, 90, 0, 6.0, 0, 0.92, cold_chain=1),
+    _offer(12, 2008, 18.00, 45, 0, 6.0, 0, 0.90, cold_chain=1),
+    # DigiSupply Licences (digital, instant)
+    _offer(13, 2009, 185.00, 9999, 0, 0.0, 0, 0.95),
+    _offer(13, 2010, 12.00, 9999, 0, 0.0, 0, 0.94),
+    _offer(13, 2011, 49.00, 9999, 0, 0.0, 0, 0.93),
+]
+
+_COMMERCE_WAREHOUSE = {"warehouse": "Shop Stockroom — Central Yard", "lat": 53.4808, "lon": -2.2426}
+COMMERCE_INVENTORY = [
+    dict(product_id=2001, warehouse=_COMMERCE_WAREHOUSE["warehouse"], lat=53.4808, lon=-2.2426, on_hand=6, reserved=0,
+         reorder_point=4, safety_stock=2, max_stock=30, unit_cost=92.0, avg_daily_usage=0.5, lead_time_days=1),
+    dict(product_id=2002, warehouse=_COMMERCE_WAREHOUSE["warehouse"], lat=53.4808, lon=-2.2426, on_hand=40, reserved=4,
+         reorder_point=20, safety_stock=10, max_stock=150, unit_cost=5.8, avg_daily_usage=4, lead_time_days=1),
+    dict(product_id=2003, warehouse=_COMMERCE_WAREHOUSE["warehouse"], lat=53.4808, lon=-2.2426, on_hand=18, reserved=2,
+         reorder_point=15, safety_stock=8, max_stock=80, unit_cost=4.6, avg_daily_usage=2, lead_time_days=1),
+]
+
+CHANNELS = [
+    dict(id=1, code="local_shop", name="Local shop / POS", kind="pos_local", fee_pct=0.0,
+         description="Walk-in counter sales — fulfil from the shelf, click & collect or order in.", enabled=1),
+    dict(id=2, code="online_store", name="Online store", kind="online", fee_pct=0.029,
+         description="Own website — sells with payment fee 2.9%; ship, dropship or digital.", enabled=1),
+    dict(id=3, code="amazon_fba", name="Amazon (FBA)", kind="marketplace", fee_pct=0.15,
+         description="Marketplace listing fulfilled from Amazon's network; 15% referral fee.", enabled=1),
+    dict(id=4, code="amazon_sfp", name="Amazon (seller fulfilled)", kind="marketplace", fee_pct=0.15,
+         description="Marketplace listing shipped by us, dropshipped or fulfilled by a 3PL.", enabled=1),
+    dict(id=5, code="ebay", name="eBay", kind="marketplace", fee_pct=0.13,
+         description="Marketplace listing — 13% final value fee.", enabled=1),
+    dict(id=6, code="etsy", name="Etsy", kind="marketplace", fee_pct=0.065,
+         description="Handmade / digital downloads ; 6.5% transaction fee.", enabled=1),
+    dict(id=7, code="wholesale", name="Wholesale / B2B", kind="wholesale", fee_pct=0.0,
+         description="Trade accounts, bulk orders and pallet volumes.", enabled=1),
+    dict(id=8, code="trade_counter", name="Trade counter", kind="trade_counter", fee_pct=0.0,
+         description="Over-the-counter trade sales collected on site.", enabled=1),
+    dict(id=9, code="phone", name="Phone / account order", kind="phone", fee_pct=0.0,
+         description="Telephone and account-managed orders.", enabled=1),
+    dict(id=10, code="food_app", name="Food delivery app", kind="marketplace", fee_pct=0.25,
+         description="Food delivery marketplace — 25% commission, same-day cold chain.", enabled=1),
+]
+
+
+def _mp(mid, marketplace, seller, product_id, title, price, shipping, days, stock, rating, reviews, fast=0, cold=0):
+    return dict(id=mid, marketplace=marketplace, seller=seller, product_id=product_id, title=title, price=price,
+                shipping_cost=shipping, delivery_days=days, stock_qty=stock, rating=rating, reviews=reviews,
+                fast=fast, cold_chain=cold, active=1)
+
+
+MP_OFFERS = [
+    _mp(1, "Amazon (FBA)", "Amazon", 2001, "Cordless Drill 18V with 2 batteries", 109.00, 0.0, 1, 50, 4.6, 2841, fast=1),
+    _mp(2, "eBay", "ToolDeals UK", 2001, "18V Combi Drill + 2×4Ah", 98.50, 4.99, 3, 30, 4.4, 612),
+    _mp(3, "Amazon (FBA)", "Amazon", 2002, "Hi-Vis Vest Class 2 (L)", 8.99, 0.0, 1, 120, 4.5, 1120, fast=1),
+    _mp(4, "eBay", "SafetyFirst", 2003, "Cut-Resistant Gloves L", 6.20, 2.50, 2, 200, 4.3, 430),
+    _mp(5, "Amazon (FBA)", "Amazon", 2004, "Hammer Drill Bit Set 20pc", 16.75, 0.0, 1, 80, 4.7, 944, fast=1),
+    _mp(6, "Amazon Fresh", "FreshDirect", 2005, "Fresh Sandwich Platter 12pc", 26.50, 3.99, 0, 25, 4.4, 318, fast=1, cold=1),
+    _mp(7, "eBay", "LocalCatering", 2005, "Party Sandwich Platter", 22.00, 6.00, 3, 10, 4.2, 41, cold=0),
+    _mp(8, "Amazon Fresh", "FreshDirect", 2006, "Arabica Coffee Beans 1kg", 13.80, 0.0, 1, 150, 4.6, 780, fast=1),
+    _mp(9, "Amazon Fresh", "FreshDirect", 2007, "Semi-Skimmed Milk 12×1L", 11.80, 3.99, 1, 80, 4.5, 455, fast=1, cold=1),
+    _mp(10, "Amazon Fresh", "FreshDirect", 2008, "Fresh Fruit Box", 19.50, 3.99, 1, 40, 4.4, 210, fast=1, cold=1),
+    _mp(11, "Etsy", "ModuForm Studio", 2011, "Modular Housing CAD Pack (24 files)", 39.00, 0.0, 0, 999, 4.8, 164, fast=1),
+    _mp(12, "Amazon (FBA)", "KneelEasy", 2021, "Ergonomic Knee Pads Pro", 21.50, 0.0, 1, 100, 4.5, 523, fast=1),
+    _mp(13, "eBay", "WorkGear Outlet", 2021, "Gel Knee Pads — Universal", 17.99, 3.00, 3, 60, 4.2, 98),
+]
+
+
+def _worker(wid, name, trade, skills, certs, day_rate, rating, on_time, city, lat, lon, available, radius, jobs, notes=""):
+    return dict(id=wid, name=name, trade=trade, skills=_j(skills), certifications=_j(certs), day_rate=day_rate,
+                rating=rating, on_time_rate=on_time, city=city, lat=lat, lon=lon, available=available,
+                radius_km=radius, completed_jobs=jobs, notes=notes)
+
+
+WORKERS = [
+    _worker(1, "Marcus Reid", "General labourer", ["general-labor", "cleaner"], ["CSCS", "PPE Awareness"], 135, 4.6, 0.94,
+            "Manchester", 53.4780, -2.2400, 1, 40, 148, "Site labouring, lifting and welfare duties."),
+    _worker(2, "Aisha Khan", "Bricklayer", ["bricklayer"], ["CSCS", "NVQ Level 2"], 210, 4.8, 0.96,
+            "Manchester", 53.4660, -2.2300, 1, 50, 212, "Block and beam, facing brickwork."),
+    _worker(3, "Tom Okafor", "Electrician", ["electrician"], ["JIB", "18th Edition", "ECS"], 285, 4.7, 0.95,
+            "Salford", 53.4880, -2.2900, 1, 45, 176, "Commercial and domestic installation and testing."),
+    _worker(4, "Elena Costa", "Delivery driver", ["driver", "general-labor"], ["Driving Licence", "FORS Van"], 150, 4.5, 0.93,
+            "Manchester", 53.4720, -2.2500, 1, 35, 96, "Multi-drop van driver, own vehicle optional."),
+    _worker(5, "Priya Shah", "Event chef", ["chef"], ["Food Hygiene", "Allergen Awareness"], 240, 4.9, 0.97,
+            "Manchester", 53.4600, -2.2600, 1, 30, 88, "Corporate and event catering."),
+    _worker(6, "Danny Lowe", "Site cleaner", ["cleaner"], ["CSCS", "COSHH"], 125, 4.2, 0.90,
+            "Stockport", 53.4106, -2.1575, 0, 30, 57, "Booked on Riverside Block A this week."),
+    _worker(7, "Sofia Berg", "Bricklayer", ["bricklayer", "general-labor"], ["CSCS", "First Aid"], 205, 4.5, 0.92,
+            "Bolton", 53.5780, -2.4210, 1, 45, 64, "Restoration and new-build brickwork."),
+    _worker(8, "Raj Patel", "Electrician", ["electrician"], ["ECS", "17th Edition"], 265, 4.4, 0.91,
+            "Leeds", 53.7997, -1.5492, 1, 40, 120, "Lighting and power installation."),
+]
+
+
+def _ds(did, name, service_type, carrier, base_cost, per_km, speed_days, co2_per_km, capacity_kg, cold_chain, notes):
+    return dict(id=did, name=name, service_type=service_type, carrier=carrier, base_cost=base_cost, per_km=per_km,
+                speed_days=speed_days, co2_per_km=co2_per_km, capacity_kg=capacity_kg, cold_chain=cold_chain,
+                available=1, notes=notes)
+
+
+DELIVERY_SERVICES = [
+    _ds(1, "Parcel courier (next day)", "parcel", "SwiftCourier", 3.50, 0.05, 1, 0.25, 25, 0, "Next-day parcel, tracked."),
+    _ds(2, "Same-day courier van", "same_day", "UrgentVan", 12.00, 1.10, 0, 0.55, 500, 0, "Dedicated van within 4 hours."),
+    _ds(3, "Pallet freight (next day)", "pallet", "PalletLine", 35.00, 0.85, 1, 0.95, 1200, 0, "Palletised distribution."),
+    _ds(4, "Artic freight (2–3 days)", "freight", "Meridian Freight", 110.00, 1.20, 3, 1.20, 24000, 0, "Full and part loads."),
+    _ds(5, "Cold-chain van (same day)", "cold_chain", "FreshFleet", 14.00, 1.20, 0, 0.60, 400, 1, "Temperature-controlled 0–5 °C."),
+    _ds(6, "Food courier (45 min)", "food", "QuickBite Riders", 4.50, 0.90, 0, 0.35, 15, 1, "Insulated bag courier for hot and chilled food."),
+    _ds(7, "Digital delivery", "digital", "DigiSupply", 0.00, 0.00, 0, 0.00, 0, 0, "Instant licence or download delivery."),
+    _ds(8, "Labour visit / mobile service", "labour_visit", "CraftTemp Mobile", 8.00, 0.45, 1, 0.35, 0, 0, "Worker travel to site."),
+]
+
+
+def seed_commerce(conn):
+    for row in COMMERCE_SUPPLIERS:
+        insert(conn, "suppliers", row)
+    for row in COMMERCE_PRODUCTS:
+        insert(conn, "products", row)
+    for o in COMMERCE_OFFERS:
+        insert(conn, "offers", o)
+    for inv in COMMERCE_INVENTORY:
+        insert(conn, "inventory", dict(inv, updated_at=_stamp(0.5)))
+    for row in CHANNELS:
+        insert(conn, "channels", row)
+    for row in MP_OFFERS:
+        insert(conn, "marketplace_offers", row)
+    for row in WORKERS:
+        insert(conn, "workers", row)
+    for row in DELIVERY_SERVICES:
+        insert(conn, "delivery_services", row)
+
+    year = engines.now_dt().year
+    # ---- seeded sales order 1: food account, awaiting fulfilment --------------
+    so1_items = [
+        (2005, 2, 36.00), (2006, 3, 19.50), (2007, 2, 15.99),
+    ]
+    sub1 = round(sum(q_ * p_ for _, q_, p_ in so1_items), 2)
+    fee1 = round(sub1 * 0.25, 2)
+    so1 = insert(conn, "sales_orders", dict(
+        code=f"SO-{year}-0001", channel_id=10, customer_name="Riverside Site Canteen", customer_type="business",
+        status="sourcing", priority="high", subtotal=sub1, channel_fee=fee1, total_cost=0.0,
+        margin=round(sub1 - fee1, 2), note="Lunch service for the Phase 2 site team — deliver chilled by 11:30.",
+        plan="{}", created_at=_stamp(2), fulfilled_at=None))
+    for pid, qty, price in so1_items:
+        insert(conn, "sales_order_items", dict(
+            sales_order_id=so1, product_id=pid, qty=qty, unit_price=price, status="sourcing",
+            option_source=None, option_title=None, cost=None, option="{}", ref=None, created_at=_stamp(2)))
+
+    # ---- seeded sales order 2: online store, already fulfilled ----------------
+    so2_items = [
+        dict(product_id=2001, qty=1, unit_price=149.99, status="fulfilled", option_source="marketplace",
+             option_title="Buy from Amazon (FBA) — Amazon", cost=109.00,
+             option=_j({"source": "marketplace", "title": "Buy from Amazon (FBA) — Amazon", "total_cost": 109.0, "eta_days": 1,
+                        "badges": ["Marketplace", "Fast"]}),
+             ref="Marketplace order Amazon (FBA)"),
+        dict(product_id=2002, qty=2, unit_price=12.50, status="scheduled", option_source="stock",
+             option_title="Ship from Shop Stockroom — Central Yard", cost=22.90,
+             option=_j({"source": "stock", "title": "Ship from Shop Stockroom — Central Yard", "total_cost": 22.9, "eta_days": 1,
+                        "badges": ["In stock", "Parcel courier (next day)"]}),
+             ref="SO-0002 courier"),
+    ]
+    sub2 = round(sum(i["qty"] * i["unit_price"] for i in so2_items), 2)
+    fee2 = round(sub2 * 0.029, 2)
+    total_cost2 = round(sum(i["cost"] for i in so2_items), 2)
+    so2 = insert(conn, "sales_orders", dict(
+        code=f"SO-{year}-0002", channel_id=2, customer_name="H. Bennett", customer_type="consumer",
+        status="fulfilled", priority="medium", subtotal=sub2, channel_fee=fee2, total_cost=total_cost2,
+        margin=round(sub2 - fee2 - total_cost2, 2), note="Online order — mixed fulfilment (marketplace + stock).",
+        plan=_j({"mixed": True}), created_at=_stamp(34), fulfilled_at=_stamp(20)))
+    for it in so2_items:
+        insert(conn, "sales_order_items", dict(sales_order_id=so2, created_at=_stamp(34), **it))
+
+    # ---- seeded labour booking for the unavailable worker ---------------------
+    insert(conn, "labour_bookings", dict(
+        worker_id=6, sales_order_id=None, task="Site clean — Riverside Block A", booking_date=_day(1), days=2,
+        day_rate=125, total=250, status="confirmed", created_at=_stamp(5)))
+
+    # ---- events for the new flows ---------------------------------------------
+    for etype, agg, agg_id, sev, msg, hours in [
+        ("SalesOrderCreated", "sales_order", so1, "info",
+         f"SO-{year}-0001 created on Food delivery app for Riverside Site Canteen — 3 item(s), £{sub1:,.2f}.", 2),
+        ("SalesOrderFulfilled", "sales_order", so2, "success",
+         f"SO-{year}-0002 fulfilled — cost £{total_cost2:,.2f}, margin £{round(sub2 - fee2 - total_cost2, 2):,.2f}.", 20),
+        ("WorkerBooked", "worker", 6, "info", "Danny Lowe booked for 2 day(s) — Site clean, Riverside Block A.", 5),
+    ]:
+        insert(conn, "events", dict(type=etype, aggregate_type=agg, aggregate_id=agg_id, severity=sev,
+                                    message=msg, payload="{}", created_at=_stamp(hours)))

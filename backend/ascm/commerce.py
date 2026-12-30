@@ -1,0 +1,779 @@
+"""All-commerce layer: channels, marketplaces (Amazon/eBay/Etsy-style), dropship,
+digital delivery, food cold-chain, labour/services and delivery services.
+
+Implemented as a mixin for SupplyChainService so it can reuse lookups, events,
+audit, shipments, approvals and the candidate set.
+"""
+from __future__ import annotations
+
+import json
+import math
+from datetime import timedelta
+
+from . import engines
+from .db import execute, insert, q, q1
+from .errors import ServiceError
+from .geo import haversine_km
+
+# Marketplace connector accounts are represented as suppliers so purchase orders
+# can reference them. They have no rows in the `offers` table.
+CONNECTOR_MAP = {"Amazon (FBA)": 21, "Amazon Fresh": 22, "eBay": 23, "Etsy": 24}
+
+SHIPMENT_MODE_KEYS = ("Van", "Pallet freight", "Artic freight", "Sea freight", "Air freight")
+
+
+class CommerceMixin:
+    # ------------------------------------------------------------------ #
+    # Small helpers
+    # ------------------------------------------------------------------ #
+    def _parse_worker(self, w):
+        row = dict(w)
+        row["skills"] = engines.jloads(row.get("skills"), [])
+        row["certifications"] = engines.jloads(row.get("certifications"), [])
+        return row
+
+    def _channel(self, channel_id):
+        if channel_id in (None, "", 0, "0"):
+            return None
+        return q1(self.conn, "SELECT * FROM channels WHERE id=?", (int(channel_id),))
+
+    def _connector_supplier(self, marketplace):
+        sid = CONNECTOR_MAP.get(marketplace)
+        row = q1(self.conn, "SELECT * FROM suppliers WHERE id=?", (sid,)) if sid else None
+        if row:
+            return row
+        return {"id": sid, "name": marketplace, "category": "Marketplace connector", "city": "Online",
+                "region": "", "country": "UK", "lat": None, "lon": None, "rating": 4.5, "on_time_rate": 0.94,
+                "quality_score": 0.9, "risk_score": 0.08, "preferred": 0, "banned": 0, "lead_time_days": 1,
+                "delivery": 1, "pickup": 0, "certifications": [], "sustainability": 0.42,
+                "monthly_capacity_units": 0, "contact": None, "since": None}
+
+    def _extra_candidate_base(self, product, offer, supplier_full, source, source_id, source_name,
+                              lat, lon, qty, required_by, excluded_reason=None, meta=None):
+        pub = self._public_supplier(supplier_full)
+        pub["rating"] = float(supplier_full.get("rating") or 4.3)
+        landed = engines.landed_cost(offer, supplier_full, qty, required_by)
+        distance = round(haversine_km(supplier_full.get("lat"), supplier_full.get("lon"), lat, lon), 1) \
+            if supplier_full.get("lat") is not None else 30.0
+        return {
+            "offer_id": None, "offer": offer, "supplier": pub, "product": product,
+            "supplier_id": supplier_full.get("id"), "product_id": product["id"],
+            "match_level": "EXACT", "distance_km": distance, "eta_days": landed["eta_days"],
+            "quality_score": float(offer.get("quality_score") or 0.9), "landed": landed,
+            "feasible": excluded_reason is None, "excluded_reason": excluded_reason,
+            "source": source, "source_id": source_id, "source_name": source_name, "meta": meta or {},
+        }
+
+    # ------------------------------------------------------------------ #
+    # Extra candidate sources (marketplace, workers, delivery services)
+    # ------------------------------------------------------------------ #
+    def _extra_candidates(self, product, qty, required_by, lat, lon, today):
+        p = product
+        ct = p.get("commerce_type") or "materials"
+        extras = []
+        if p.get("marketplace_ok"):
+            for m in q(self.conn, "SELECT * FROM marketplace_offers WHERE product_id=? AND active=1 ORDER BY price", (p["id"],)):
+                sup = self._connector_supplier(m["marketplace"])
+                sup = dict(sup)
+                rating = float(m.get("rating") or 4.4)
+                sup.update({
+                    "rating": rating,
+                    "on_time_rate": 0.97 if int(m.get("delivery_days") or 0) <= 1 else 0.88,
+                    "quality_score": min(1.0, rating / 5.0),
+                    "risk_score": round(max(0.04, (5.0 - rating) * 0.06), 2),
+                    "preferred": 0, "sustainability": 0.42,
+                    "lead_time_days": int(m.get("delivery_days") or 0),
+                })
+                offer = {
+                    "id": None, "supplier_id": sup.get("id"), "product_id": p["id"],
+                    "unit_price": float(m["price"]), "stock_qty": int(m["stock_qty"]), "min_order_qty": 1,
+                    "lead_time_days": int(m.get("delivery_days") or 0), "delivery_cost": float(m.get("shipping_cost") or 0),
+                    "delivery_days": 0, "tax_rate": 0.0, "duty_rate": 0.0, "insurance_rate": 0.0,
+                    "handling_fee": 0.0, "discount_pct": 0.0, "discount_min_qty": 0,
+                    "quality_score": min(1.0, rating / 5.0), "delivery_available": 1, "valid_until": None,
+                    "cold_chain": int(m.get("cold_chain") or 0),
+                }
+                reason = None
+                shelf = p.get("shelf_life_days")
+                if p.get("cold_chain") and not m.get("cold_chain"):
+                    reason = "Cold-chain capability required"
+                elif shelf is not None and int(m.get("delivery_days") or 0) > max(0, int(shelf) - 1):
+                    reason = f"Shelf life ({int(shelf)}d) too short for a {int(m.get('delivery_days') or 0)}d delivery"
+                elif int(m["stock_qty"]) < qty:
+                    reason = f"Insufficient marketplace stock ({int(m['stock_qty'])} available)"
+                cand = self._extra_candidate_base(p, offer, sup, "marketplace", m["id"], m["marketplace"],
+                                                  lat, lon, qty, required_by, reason, meta=dict(m))
+                extras.append(cand)
+
+        if ct == "labour":
+            skill = p.get("service_skill")
+            req_certs = p.get("required_certs") or []
+            for w in q(self.conn, "SELECT * FROM workers"):
+                wk = self._parse_worker(w)
+                if skill and skill not in wk["skills"]:
+                    continue
+                rating = float(wk.get("rating") or 4.5)
+                distance = round(haversine_km(wk["lat"], wk["lon"], lat, lon), 1)
+                travel = round(0.45 * distance * 2, 2)
+                sup = {
+                    "id": None, "name": wk["name"], "category": wk["trade"], "city": wk["city"],
+                    "region": "", "rating": rating, "on_time_rate": float(wk.get("on_time_rate") or 0.93),
+                    "quality_score": min(1.0, rating / 5.0),
+                    "risk_score": round(max(0.04, (5.0 - rating) * 0.06), 2),
+                    "preferred": 0, "banned": 0, "sustainability": 0.55, "lead_time_days": 1,
+                    "delivery": 1, "pickup": 0, "lat": wk["lat"], "lon": wk["lon"],
+                    "monthly_capacity_units": int(30 * float(wk.get("radius_km") or 40) / 40),
+                }
+                offer = {
+                    "id": None, "supplier_id": None, "product_id": p["id"],
+                    "unit_price": float(wk["day_rate"]), "stock_qty": 60, "min_order_qty": 1,
+                    "lead_time_days": 1, "delivery_cost": travel, "delivery_days": 0,
+                    "tax_rate": 0.2, "duty_rate": 0.0, "insurance_rate": 0.0, "handling_fee": 0.0,
+                    "discount_pct": 0.0, "discount_min_qty": 0, "quality_score": min(1.0, rating / 5.0),
+                    "delivery_available": 1, "valid_until": None, "cold_chain": 0,
+                }
+                missing = [c for c in req_certs if c not in wk["certifications"]]
+                reason = None
+                if not wk["available"]:
+                    reason = "Worker currently booked"
+                elif missing:
+                    reason = "Missing certification: " + ", ".join(missing)
+                cand = self._extra_candidate_base(p, offer, sup, "worker", wk["id"], wk["name"], lat, lon,
+                                                  qty, required_by, reason, meta=wk)
+                cand["supplier"]["id"] = None
+                extras.append(cand)
+
+        if ct == "transport":
+            spec = engines.jloads(p.get("spec"), {})
+            dtype = spec.get("delivery_type")
+            for ds in q(self.conn, "SELECT * FROM delivery_services WHERE available=1"):
+                if dtype and ds["service_type"] != dtype:
+                    continue
+                if p.get("cold_chain") and not ds.get("cold_chain"):
+                    continue
+                distance = 15.0
+                unit_cost = round(float(ds["base_cost"]) + float(ds["per_km"]) * distance, 2)
+                sup = {
+                    "id": None, "name": ds["carrier"], "category": "Delivery service", "city": "Local",
+                    "region": "", "rating": 4.5, "on_time_rate": 0.94, "quality_score": 0.9,
+                    "risk_score": 0.08, "preferred": 1, "banned": 0, "sustainability": 0.55,
+                    "lead_time_days": int(ds["speed_days"]), "delivery": 1, "pickup": 0, "lat": None, "lon": None,
+                }
+                offer = {
+                    "id": None, "supplier_id": None, "product_id": p["id"], "unit_price": unit_cost,
+                    "stock_qty": 999, "min_order_qty": 1, "lead_time_days": int(ds["speed_days"]),
+                    "delivery_cost": 0.0, "delivery_days": 0, "tax_rate": 0.2, "duty_rate": 0.0,
+                    "insurance_rate": 0.0, "handling_fee": 0.0, "discount_pct": 0.0, "discount_min_qty": 0,
+                    "quality_score": 0.9, "delivery_available": 1, "valid_until": None, "cold_chain": int(ds.get("cold_chain") or 0),
+                }
+                cand = self._extra_candidate_base(p, offer, sup, "delivery", ds["id"], ds["name"], lat, lon,
+                                                  qty, required_by, None, meta=dict(ds))
+                extras.append(cand)
+        return extras
+
+    # ------------------------------------------------------------------ #
+    # Reference data endpoints
+    # ------------------------------------------------------------------ #
+    def list_channels(self):
+        return q(self.conn, "SELECT * FROM channels ORDER BY id")
+
+    def list_marketplace_offers(self, product_id=None):
+        sql = ("SELECT m.*, p.name AS product_name, p.unit, p.commerce_type, p.cold_chain AS product_cold_chain "
+               "FROM marketplace_offers m JOIN products p ON p.id = m.product_id")
+        if product_id:
+            return q(self.conn, sql + " WHERE m.product_id=? AND m.active=1 ORDER BY m.delivery_days, m.price", (int(product_id),))
+        return q(self.conn, sql + " ORDER BY m.product_id, m.price")
+
+    def list_workers(self):
+        rows = [self._parse_worker(r) for r in q(self.conn, "SELECT * FROM workers ORDER BY available DESC, rating DESC, name")]
+        return rows
+
+    def list_delivery_services(self):
+        return q(self.conn, "SELECT * FROM delivery_services ORDER BY service_type, base_cost")
+
+    def list_labour_bookings(self):
+        return q(self.conn, """
+            SELECT b.*, w.name AS worker_name, w.trade, w.city FROM labour_bookings b
+            JOIN workers w ON w.id = b.worker_id ORDER BY b.created_at DESC, b.id DESC""")
+
+    def commerce_summary(self):
+        prod_rows = q(self.conn, "SELECT * FROM products")
+        by_type: dict[str, int] = {}
+        for r in prod_rows:
+            ct = r.get("commerce_type") or "materials"
+            by_type[ct] = by_type.get(ct, 0) + 1
+        return {
+            "commerce_types": [{"type": k, "count": by_type[k]} for k in sorted(by_type)],
+            "channels": self.list_channels(),
+            "marketplace_offers": q1(self.conn, "SELECT COUNT(*) AS c FROM marketplace_offers WHERE active=1")["c"],
+            "marketplaces": [r["marketplace"] for r in q(self.conn, "SELECT DISTINCT marketplace FROM marketplace_offers ORDER BY marketplace")],
+            "workers": {
+                "total": q1(self.conn, "SELECT COUNT(*) AS c FROM workers")["c"],
+                "available": q1(self.conn, "SELECT COUNT(*) AS c FROM workers WHERE available=1")["c"],
+            },
+            "delivery_services": q1(self.conn, "SELECT COUNT(*) AS c FROM delivery_services WHERE available=1")["c"],
+            "sales_orders": {
+                "total": q1(self.conn, "SELECT COUNT(*) AS c FROM sales_orders")["c"],
+                "open": q1(self.conn, "SELECT COUNT(*) AS c FROM sales_orders WHERE status IN ('sourcing','in_progress')")["c"],
+            },
+            "bookings": q1(self.conn, "SELECT COUNT(*) AS c FROM labour_bookings")["c"],
+        }
+
+    # ------------------------------------------------------------------ #
+    # Fulfilment options (stock / supplier / dropship / marketplace / digital / labour / transport)
+    # ------------------------------------------------------------------ #
+    def _all_delivery(self):
+        return q(self.conn, "SELECT * FROM delivery_services WHERE available=1 ORDER BY base_cost")
+
+    def _delivery_services_for(self, product, channel, qty):
+        ct = product.get("commerce_type") or "materials"
+        ds_all = self._all_delivery()
+        if channel and channel.get("kind") in ("pos_local", "trade_counter"):
+            return []
+        if product.get("instant") or ct == "digital":
+            return [d for d in ds_all if d["service_type"] == "digital"]
+        if product.get("cold_chain") or ct == "food":
+            return [d for d in ds_all if d["cold_chain"] and d["service_type"] in ("cold_chain", "food")]
+        if ct == "labour":
+            return [d for d in ds_all if d["service_type"] == "labour_visit"]
+        return [d for d in ds_all if d["service_type"] in ("parcel", "same_day", "pallet", "freight")]
+
+    def fulfilment_options(self, product_id, qty=1.0, channel_id=None, required_by=None, lat=None, lon=None):
+        product = self._product(int(product_id))
+        if not product:
+            raise ServiceError("Unknown product", 404)
+        try:
+            qty = float(qty)
+        except (TypeError, ValueError):
+            raise ServiceError("qty must be numeric", 422)
+        if qty <= 0:
+            raise ServiceError("qty must be greater than zero", 422)
+        channel = self._channel(channel_id)
+        ct = product.get("commerce_type") or "materials"
+        lat = float(lat) if lat not in (None, "") else 53.4808
+        lon = float(lon) if lon not in (None, "") else -2.2426
+        today = engines.today_date()
+        due = engines.parse_date(required_by)
+        days_avail = (due - today).days if due else None
+        options = []
+
+        def add(opt):
+            opt.setdefault("eligible", True)
+            opt.setdefault("excluded_reason", None)
+            options.append(opt)
+
+        # 1) Stock in a warehouse -------------------------------------------------
+        if ct not in ("labour", "transport") and not product.get("instant"):
+            pickup = bool(channel and channel.get("kind") in ("pos_local", "trade_counter"))
+            for i in q(self.conn, "SELECT * FROM inventory WHERE product_id=?", (product["id"],)):
+                available = float(i["on_hand"]) - float(i["reserved"])
+                eligible = available >= qty
+                reason = None if eligible else f"Insufficient stock ({available:g} available)"
+                ds_list = self._delivery_services_for(product, channel, qty) if eligible else []
+                del_cost, eta, del_name, co2 = 0.0, 0, ("Customer collection" if pickup else "Local delivery"), 0.0
+                if not pickup and ds_list:
+                    dist = 15.0
+                    ds = min(ds_list, key=lambda d: d["base_cost"] + d["per_km"] * dist)
+                    del_cost = round(float(ds["base_cost"]) + float(ds["per_km"]) * dist, 2)
+                    eta = int(ds["speed_days"])
+                    del_name = ds["name"]
+                    co2 = 0.0 if product.get("instant") else round(0.55 * dist, 2) if ds["service_type"] != "digital" else 0.0
+                cogs = round(qty * float(i["unit_cost"]), 2)
+                fees = 0.0 if product.get("instant") else round(max(2.5, cogs * 0.02), 2)
+                total = round(cogs + fees + del_cost, 2)
+                add({
+                    "id": f"stock-{i['id']}", "source": "stock", "title": f"Ship from {i['warehouse']}",
+                    "provider": i["warehouse"], "subtitle": del_name, "unit_price": round(total / qty, 2),
+                    "goods_cost": cogs, "delivery_cost": del_cost, "fees": fees, "total_cost": total,
+                    "eta_days": eta, "eligible": eligible, "excluded_reason": reason, "rating": 4.6,
+                    "risk": 0.04, "sustainability": 0.6, "co2_kg": co2,
+                    "badges": ["In stock"] + (["Collection"] if pickup else [del_name]),
+                    "detail": {"warehouse": i["warehouse"], "inventory_id": i["id"], "delivery_service": del_name,
+                               "stock_available": round(available, 2)},
+                })
+
+        # candidates power supplier / dropship / marketplace / digital / labour / transport options
+        cands = self._candidate_set(product, qty, required_by, lat, lon, 0.0, allow_substitutes=False)
+        sup_c = sorted([c for c in cands if c.get("source") == "supplier"],
+                       key=lambda c: (c.get("excluded_reason") is not None, c["landed"]["total"]))
+        for c in sup_c[:3]:
+            landed = c["landed"]
+            eligible = not c.get("excluded_reason")
+            add({
+                "id": f"supplier-{c['offer_id']}", "source": "supplier",
+                "title": f"Order from {c['supplier']['name']}",
+                "provider": c["supplier"]["name"], "subtitle": f"Purchase order · ETA {c['eta_days']}d",
+                "unit_price": round(landed["landed_unit"], 2), "goods_cost": landed["goods"],
+                "delivery_cost": landed["delivery"], "fees": round(landed["total"] - landed["goods"] - landed["delivery"], 2),
+                "total_cost": landed["total"], "eta_days": c["eta_days"], "eligible": eligible,
+                "excluded_reason": c.get("excluded_reason"), "rating": c["supplier"].get("rating", 4.3),
+                "risk": c["supplier"].get("risk_score", 0.1), "sustainability": c["supplier"].get("sustainability", 0.5),
+                "co2_kg": engines.estimate_co2(c["distance_km"] or 15, "Van"),
+                "badges": ["Supplier"] + (["Cold chain"] if c["offer"].get("cold_chain") else []),
+                "detail": {"supplier_id": c["supplier_id"], "offer_id": c["offer_id"], "landed": landed,
+                           "eta_days": c["eta_days"], "match": c["match_level"]},
+            })
+            if eligible and ct in ("retail", "materials", "food") and not product.get("instant"):
+                if product.get("cold_chain") and not c["offer"].get("cold_chain"):
+                    continue
+                ds_fee = 3.50
+                add({
+                    "id": f"dropship-{c['offer_id']}", "source": "dropship",
+                    "title": f"Dropship direct from {c['supplier']['name']}",
+                    "provider": c["supplier"]["name"], "subtitle": "Supplier ships straight to the customer",
+                    "unit_price": round((landed["total"] + ds_fee) / qty, 2), "goods_cost": landed["goods"],
+                    "delivery_cost": round(landed["delivery"] + ds_fee, 2),
+                    "fees": round(landed["total"] - landed["goods"] - landed["delivery"], 2),
+                    "total_cost": round(landed["total"] + ds_fee, 2), "eta_days": c["eta_days"] + 1,
+                    "eligible": True, "excluded_reason": None, "rating": c["supplier"].get("rating", 4.3),
+                    "risk": round(min(1.0, float(c["supplier"].get("risk_score", 0.1)) + 0.04), 2),
+                    "sustainability": c["supplier"].get("sustainability", 0.5),
+                    "co2_kg": engines.estimate_co2(c["distance_km"] or 15, "Van"),
+                    "badges": ["Dropship"],
+                    "detail": {"supplier_id": c["supplier_id"], "offer_id": c["offer_id"], "dropship_fee": ds_fee},
+                })
+
+        for c in cands:
+            if c.get("source") != "marketplace":
+                continue
+            m = c.get("meta") or {}
+            price = float(m.get("price") or c["offer"]["unit_price"])
+            shipping = float(m.get("shipping_cost") or 0)
+            total = round(price * qty + shipping, 2)
+            rating = float(m.get("rating") or 4.4)
+            add({
+                "id": f"market-{c['source_id']}", "source": "marketplace",
+                "title": f"Buy from {m.get('marketplace')} — {m.get('seller')}",
+                "provider": m.get("marketplace"), "subtitle": f"{m.get('title') or product['name']} · {int(m.get('delivery_days') or 0)}d delivery",
+                "unit_price": round(total / qty, 2), "goods_cost": round(price * qty, 2),
+                "delivery_cost": shipping, "fees": 0.0, "total_cost": total,
+                "eta_days": int(m.get("delivery_days") or 0), "eligible": not c.get("excluded_reason"),
+                "excluded_reason": c.get("excluded_reason"), "rating": rating,
+                "risk": round(max(0.04, (5.0 - rating) * 0.06), 2), "sustainability": 0.42,
+                "co2_kg": 0.0 if product.get("instant") else 0.66,
+                "badges": ["Marketplace"] + (["Fast"] if m.get("fast") else []) + (["Cold chain"] if m.get("cold_chain") else []),
+                "detail": {"marketplace": m.get("marketplace"), "seller": m.get("seller"),
+                           "marketplace_offer_id": c["source_id"], "rating": m.get("rating"),
+                           "reviews": m.get("reviews"), "supplier_id": c.get("supplier_id")},
+            })
+
+        if product.get("instant") or ct == "digital":
+            dig = [c for c in sup_c if not c.get("excluded_reason")]
+            for c in dig[:1]:
+                total = round(c["landed"]["total"], 2)
+                add({
+                    "id": f"digital-{c['offer_id']}", "source": "digital", "title": "Instant digital delivery",
+                    "provider": c["supplier"]["name"],
+                    "subtitle": "Licence / download delivered immediately — no shipping",
+                    "unit_price": round(total / qty, 2), "goods_cost": c["landed"]["goods"],
+                    "delivery_cost": 0.0, "fees": round(total - c["landed"]["goods"], 2),
+                    "total_cost": total, "eta_days": 0, "eligible": True, "excluded_reason": None,
+                    "rating": c["supplier"].get("rating", 4.6), "risk": 0.03, "sustainability": 0.8,
+                    "co2_kg": 0.0, "badges": ["Digital", "Instant"],
+                    "detail": {"supplier_id": c["supplier_id"], "offer_id": c["offer_id"], "licence": True},
+                })
+
+        for c in cands:
+            if c.get("source") != "worker":
+                continue
+            w = c.get("meta") or {}
+            landed = c["landed"]
+            rating = float(w.get("rating") or 4.5)
+            add({
+                "id": f"labour-{c['source_id']}", "source": "labour",
+                "title": f"{w.get('name')} — {w.get('trade')}", "provider": w.get("name"),
+                "subtitle": f"★ {rating:.1f} · {int(w.get('completed_jobs') or 0)} jobs · {w.get('city')} · £{float(w.get('day_rate') or 0):,.2f}/day",
+                "unit_price": round(landed["landed_unit"], 2), "goods_cost": landed["goods"],
+                "delivery_cost": landed["delivery"],
+                "fees": round(landed["total"] - landed["goods"] - landed["delivery"], 2),
+                "total_cost": landed["total"], "eta_days": c["eta_days"], "eligible": not c.get("excluded_reason"),
+                "excluded_reason": c.get("excluded_reason"), "rating": rating,
+                "risk": round(max(0.05, (5.0 - rating) * 0.06), 2), "sustainability": 0.55,
+                "co2_kg": round(0.55 * (c.get("distance_km") or 0), 1),
+                "badges": ["Labour"] + list((w.get("certifications") or [])[:2]),
+                "detail": {"worker_id": c["source_id"], "skills": w.get("skills") or [],
+                           "certifications": w.get("certifications") or [], "day_rate": w.get("day_rate"),
+                           "trade": w.get("trade")},
+            })
+
+        for c in cands:
+            if c.get("source") != "delivery":
+                continue
+            ds = c.get("meta") or {}
+            landed = c["landed"]
+            add({
+                "id": f"transport-{c['source_id']}", "source": "transport",
+                "title": ds.get("name") or "Delivery service", "provider": ds.get("carrier") or ds.get("name"),
+                "subtitle": f"{str(ds.get('service_type') or '').replace('_', ' ').title()} · ETA {c['eta_days']}d · up to {float(ds.get('capacity_kg') or 0):g} kg",
+                "unit_price": round(landed["landed_unit"], 2), "goods_cost": landed["goods"],
+                "delivery_cost": 0.0, "fees": round(landed["total"] - landed["goods"], 2),
+                "total_cost": landed["total"], "eta_days": c["eta_days"], "eligible": not c.get("excluded_reason"),
+                "excluded_reason": c.get("excluded_reason"), "rating": 4.5, "risk": 0.1, "sustainability": 0.55,
+                "co2_kg": round(float(ds.get("co2_per_km") or 0.3) * 15, 1),
+                "badges": ["Delivery service"] + (["Cold chain"] if ds.get("cold_chain") else []),
+                "detail": {"delivery_service_id": c["source_id"], "carrier": ds.get("carrier"),
+                           "service_type": ds.get("service_type")},
+            })
+
+        scored = engines.score_fulfilment_options(options, days_available=days_avail)
+        eligible = [o for o in scored if o.get("eligible")]
+        recommended = eligible[0] if eligible else None
+        if recommended:
+            recommended["recommended"] = True
+        return {
+            "product": product, "qty": qty, "channel": channel, "required_by": required_by,
+            "generated_at": engines.now_iso(), "days_available": days_avail,
+            "options": scored, "eligible_count": len(eligible), "recommended": recommended,
+            "channel_fee_pct": float(channel.get("fee_pct") or 0) if channel else None,
+        }
+
+    # ------------------------------------------------------------------ #
+    # Sales orders (unified across channels)
+    # ------------------------------------------------------------------ #
+    def _next_so(self):
+        year = engines.now_dt().year
+        mx = 0
+        for r in q(self.conn, "SELECT code FROM sales_orders WHERE code LIKE ?", (f"SO-{year}-%",)):
+            try:
+                mx = max(mx, int(r["code"].rsplit("-", 1)[1]))
+            except (ValueError, IndexError):
+                pass
+        return f"SO-{year}-{mx + 1:04d}"
+
+    def _so_item_view(self, it, product=None):
+        p = product or self._product(it["product_id"]) or {}
+        opt = engines.jloads(it.get("option"), {})
+        row = dict(it)
+        row.update({"product_name": p.get("name"), "unit": p.get("unit"),
+                    "commerce_type": p.get("commerce_type") or "materials", "option": opt,
+                    "margin": round(float(it.get("unit_price") or 0) * float(it.get("qty") or 0) - float(it.get("cost") or 0), 2)
+                    if it.get("cost") is not None else None})
+        return row
+
+    def _sales_order_detail(self, order_id):
+        o = q1(self.conn, "SELECT * FROM sales_orders WHERE id=?", (order_id,))
+        if not o:
+            return None
+        ch = q1(self.conn, "SELECT * FROM channels WHERE id=?", (o["channel_id"],)) or {}
+        items = []
+        for raw in q(self.conn, "SELECT * FROM sales_order_items WHERE sales_order_id=? ORDER BY id", (order_id,)):
+            p = self._product(raw["product_id"]) or {}
+            it = self._so_item_view(raw, p)
+            if raw["status"] == "sourcing":
+                if not it["option"]:
+                    try:
+                        fo = self.fulfilment_options(p["id"], float(raw["qty"]), ch.get("id"))
+                        rec = fo.get("recommended")
+                        if rec:
+                            it["option"] = {k: rec.get(k) for k in ("id", "source", "title", "provider", "subtitle", "total_cost", "eta_days", "badges", "score", "detail")}
+                    except Exception:
+                        pass
+                it["preview"] = it["option"] or None
+            items.append(it)
+        row = dict(o)
+        row["plan"] = engines.jloads(o.get("plan"), {})
+        row.update({"channel_name": ch.get("name"), "channel_kind": ch.get("kind"),
+                    "fee_pct": ch.get("fee_pct"), "items": items, "item_count": len(items)})
+        return row
+
+    def list_sales_orders(self):
+        return q(self.conn, """
+            SELECT so.*, c.name AS channel_name, c.kind AS channel_kind, c.fee_pct AS fee_pct,
+              (SELECT COUNT(*) FROM sales_order_items i WHERE i.sales_order_id = so.id) AS item_count
+            FROM sales_orders so LEFT JOIN channels c ON c.id = so.channel_id
+            ORDER BY so.created_at DESC, so.id DESC""")
+
+    def create_sales_order(self, body):
+        channel = self._channel(body.get("channel_id"))
+        if not channel:
+            raise ServiceError("A valid channel_id is required", 422)
+        items_in = body.get("items") or []
+        if not items_in:
+            raise ServiceError("At least one item is required", 422)
+        customer = str(body.get("customer_name") or "Walk-in customer").strip() or "Walk-in customer"
+        ctype = body.get("customer_type") or "consumer"
+        priority = body.get("priority") or "medium"
+        prepared = []
+        subtotal = 0.0
+        for it in items_in:
+            product = self._product(it.get("product_id"))
+            if not product:
+                raise ServiceError(f"Unknown product {it.get('product_id')}", 404)
+            try:
+                qty = float(it.get("qty"))
+            except (TypeError, ValueError):
+                raise ServiceError("Each item needs a numeric qty", 422)
+            if qty <= 0:
+                raise ServiceError("Each item needs a qty greater than zero", 422)
+            unit_price = it.get("unit_price")
+            if unit_price in (None, ""):
+                unit_price = product.get("sale_price")
+            if unit_price in (None, "") or float(unit_price) <= 0:
+                raise ServiceError(f"A unit price is required for {product['name']}", 422)
+            unit_price = round(float(unit_price), 2)
+            subtotal += unit_price * qty
+            prepared.append((product, qty, unit_price, it.get("required_by") or body.get("required_by")))
+        fee_pct = float(channel.get("fee_pct") or 0)
+        subtotal = round(subtotal, 2)
+        fee = round(subtotal * fee_pct, 2)
+        code = self._next_so()
+        so_id = insert(self.conn, "sales_orders", dict(
+            code=code, channel_id=channel["id"], customer_name=customer, customer_type=ctype,
+            status="sourcing", priority=priority, subtotal=subtotal, channel_fee=fee, total_cost=0.0,
+            margin=round(subtotal - fee, 2), note=(body.get("note") or "").strip() or None, plan="{}",
+            created_at=engines.now_iso(), fulfilled_at=None))
+        for product, qty, unit_price, req_by in prepared:
+            rec = None
+            try:
+                fo = self.fulfilment_options(product["id"], qty, channel["id"], req_by)
+                rec = fo.get("recommended")
+            except Exception:
+                rec = None
+            snap = {k: rec.get(k) for k in ("id", "source", "title", "provider", "subtitle", "unit_price",
+                                            "total_cost", "eta_days", "badges", "detail", "score") if k in rec} if rec else {}
+            insert(self.conn, "sales_order_items", dict(
+                sales_order_id=so_id, product_id=product["id"], qty=qty, unit_price=unit_price,
+                status="sourcing", option_source=(rec or {}).get("source"), option_title=(rec or {}).get("title"),
+                cost=(rec or {}).get("total_cost"), option=json.dumps(snap), ref=None, created_at=engines.now_iso()))
+        self._event("SalesOrderCreated", "sales_order", so_id,
+                    f"{code} created on {channel['name']} for {customer} — {len(prepared)} item(s), £{subtotal:,.2f}.", "info")
+        self._audit("sales", "sales_order.create", "sales_order", so_id, code)
+        return self._sales_order_detail(so_id)
+
+    # -- fulfilment execution ------------------------------------------------
+    def _create_sales_shipment(self, so, product, opt, mode, origin, carrier, eta_days,
+                               digital=False, eta_date_override=None, qty=1.0):
+        eta = eta_date_override or (engines.now_dt() + timedelta(days=int(eta_days))).date().isoformat()
+        distance = 0.0 if digital else 14.0
+        weight = 0.0 if digital else max(0.5, round(qty * 3.0, 1))
+        co2 = 0.0 if digital else engines.estimate_co2(distance, mode if mode in SHIPMENT_MODE_KEYS else ("Pallet freight" if mode == "Pallet freight" else "Van"))
+        tracking = ("DIG-" if digital else "SO-") + f"{so['id']:04d}-{self.random.randint(100, 999)}"
+        status = "delivered" if digital else "scheduled"
+        sid = insert(self.conn, "shipments", dict(
+            tracking_no=tracking, order_id=None, supplier_id=None, project_id=None, carrier=carrier, mode=mode,
+            origin=origin, destination=so["customer_name"], status=status, distance_km=distance,
+            weight_kg=weight, cost=round(float(opt.get("delivery_cost") or 0), 2), co2_kg=co2,
+            progress=1.0 if digital else 0.0, eta=eta, delay_reason=None, created_at=engines.now_iso()))
+        return q1(self.conn, "SELECT * FROM shipments WHERE id=?", (sid,))
+
+    def _execute_fulfilment(self, so, it, product, channel, opt, qty=None):
+        now = engines.now_iso()
+        source = opt["source"]
+        detail = opt.get("detail") or {}
+        qty = float(it["qty"]) if qty is None else float(qty)
+        cost = round(float(opt.get("total_cost") or 0), 2)
+        snap = json.dumps({k: opt.get(k) for k in ("id", "source", "title", "provider", "subtitle", "unit_price",
+                                                   "total_cost", "eta_days", "badges", "detail", "score", "score_components")})
+        ref, status, eta_date = "", "fulfilled", None
+        carrier_mode = "Van"
+        if source == "stock":
+            inv = q1(self.conn, """SELECT * FROM inventory WHERE product_id=? AND COALESCE(on_hand,0)-COALESCE(reserved,0) >= ?
+                                   ORDER BY CASE WHEN warehouse LIKE 'Central%' THEN 0 ELSE 1 END, id LIMIT 1""", (product["id"], qty))
+            if not inv:
+                return {"item_id": it["id"], "ok": False, "message": "Stock no longer available — re-quote and try again", "cost": 0.0, "status": "sourcing"}
+            execute(self.conn, "UPDATE inventory SET on_hand = on_hand - ?, updated_at=? WHERE id=?", (qty, now, inv["id"]))
+            insert(self.conn, "stock_movements", dict(inventory_id=inv["id"], type="out", qty=qty, reference=so["code"],
+                                                      reason=f"Sales order {so['code']} ({channel.get('name', '')})", created_at=now))
+            pickup = channel.get("kind") in ("pos_local", "trade_counter")
+            if pickup:
+                status, ref = "fulfilled", "Collected in store"
+            else:
+                mode = "Pallet freight" if qty >= 8 else "Van"
+                ship = self._create_sales_shipment(so, product, opt, mode, inv["warehouse"],
+                                                   f"{str(inv['warehouse']).split('—')[0].strip()} van", int(opt.get("eta_days") or 0), qty=qty)
+                status, ref, eta_date = "scheduled", ship["tracking_no"], ship["eta"]
+            cost = round(float(opt.get("total_cost") or 0), 2)
+        elif source in ("supplier", "dropship"):
+            sup = q1(self.conn, "SELECT * FROM suppliers WHERE id=?", (detail.get("supplier_id"),))
+            offer = q1(self.conn, "SELECT * FROM offers WHERE id=?", (detail.get("offer_id"),))
+            if not sup or not offer:
+                return {"item_id": it["id"], "ok": False, "message": "Supplier offer unavailable", "cost": 0.0, "status": "sourcing"}
+            landed = engines.landed_cost(offer, sup, qty)
+            extra = 3.5 if source == "dropship" else 0.0
+            total = round(landed["total"] + extra, 2)
+            breakdown = dict(landed)
+            breakdown["dropship_fee"] = extra
+            breakdown["total"] = total
+            pol = engines.evaluate_policy(total, sup, "EXACT", self.policies(), today_spend=self._today_spend())
+            if pol["decision"] == "BLOCKED":
+                return {"item_id": it["id"], "ok": False, "message": "Blocked by policy: " + "; ".join(pol["reasons"]), "cost": 0.0, "status": "sourcing"}
+            po = self._next_po()
+            ste = "approved" if pol["decision"] == "AUTO_APPROVED" else "pending_approval"
+            eta = (engines.now_dt() + timedelta(days=int(breakdown["eta_days"]))).date().isoformat()
+            order_id = insert(self.conn, "orders", dict(
+                po_number=po, rfq_id=None, bid_id=None, requirement_id=None, project_id=None,
+                supplier_id=sup["id"], product_id=product["id"], qty=qty, unit_price=offer["unit_price"],
+                landed_cost=total, landed_breakdown=json.dumps(breakdown), match_level="EXACT", status=ste,
+                approval_required=1 if ste == "pending_approval" else 0,
+                approved_by="policy: auto-approved" if ste == "approved" else None, created_at=now, eta=eta,
+                notes=f"{'Dropship' if source == 'dropship' else 'Sales order'} for {so['code']} — {channel.get('name', '')}"))
+            if ste == "approved":
+                mode = "Pallet freight" if qty >= 8 else "Van"
+                ship = self._create_sales_shipment(so, product, opt, mode, sup["city"],
+                                                   f"{str(sup['name']).split()[0]} Fleet", int(breakdown["eta_days"]), qty=qty)
+                status, ref, eta_date = "ordered", po, ship["eta"]
+            else:
+                self._approval_row(order_id, "; ".join(pol["reasons"]), "Sales fulfilment agent")
+                status, ref = "awaiting_approval", po
+            cost = total
+        elif source == "marketplace":
+            mo = q1(self.conn, "SELECT * FROM marketplace_offers WHERE id=?", (detail.get("marketplace_offer_id"),))
+            if not mo:
+                return {"item_id": it["id"], "ok": False, "message": "Marketplace listing unavailable", "cost": 0.0, "status": "sourcing"}
+            sid = detail.get("supplier_id") or CONNECTOR_MAP.get(mo["marketplace"])
+            po = self._next_po()
+            eta = (engines.now_dt() + timedelta(days=int(mo.get("delivery_days") or 0))).date().isoformat()
+            insert(self.conn, "orders", dict(
+                po_number=po, rfq_id=None, bid_id=None, requirement_id=None, project_id=None, supplier_id=sid,
+                product_id=product["id"], qty=qty, unit_price=mo["price"], landed_cost=cost,
+                landed_breakdown=json.dumps({"goods": round(float(mo["price"]) * qty, 2),
+                                             "delivery": float(mo.get("shipping_cost") or 0), "total": cost,
+                                             "eta_days": int(mo.get("delivery_days") or 0), "source": "marketplace",
+                                             "marketplace": mo["marketplace"]}),
+                match_level="EXACT", status="approved", approval_required=0,
+                approved_by="sales: marketplace purchase", created_at=now, eta=eta,
+                notes=f"Marketplace order for {so['code']} — {mo['marketplace']} ({mo['seller']})"))
+            ship = self._create_sales_shipment(so, product, opt, "Parcel", mo["marketplace"],
+                                               f"{mo['marketplace']} Logistics", int(mo.get("delivery_days") or 0), qty=qty)
+            status, ref, eta_date = "ordered", f"{po} · {ship['tracking_no']}", ship["eta"]
+        elif source == "digital":
+            supplier_id, offer_id = detail.get("supplier_id"), detail.get("offer_id")
+            refs = []
+            if offer_id:
+                po = self._next_po()
+                insert(self.conn, "orders", dict(
+                    po_number=po, rfq_id=None, bid_id=None, requirement_id=None, project_id=None, supplier_id=supplier_id,
+                    product_id=product["id"], qty=qty, unit_price=round(cost / qty, 2), landed_cost=cost,
+                    landed_breakdown=json.dumps({"goods": cost, "delivery": 0.0, "total": cost, "eta_days": 0, "source": "digital"}),
+                    match_level="EXACT", status="approved", approval_required=0, approved_by="policy: instant digital",
+                    created_at=now, eta=eta_date or engines.now_iso()[:10],
+                    notes=f"Digital licence for {so['code']} — instant delivery"))
+                refs.append(po)
+            ship = self._create_sales_shipment(so, product, opt, "Digital", opt.get("provider") or "Digital delivery",
+                                               "Digital delivery", 0, digital=True, qty=qty)
+            refs.append(ship["tracking_no"])
+            status, ref, eta_date = "fulfilled", " · ".join(refs), engines.now_iso()[:10]
+        elif source == "labour":
+            wid = detail.get("worker_id")
+            w = q1(self.conn, "SELECT * FROM workers WHERE id=?", (wid,))
+            if not w or not w["available"]:
+                return {"item_id": it["id"], "ok": False, "message": "Worker is no longer available", "cost": 0.0, "status": "sourcing"}
+            days = qty
+            day_rate = float(detail.get("day_rate") or w["day_rate"])
+            bdate = (engines.now_dt() + timedelta(days=1)).date().isoformat()
+            booking_id = insert(self.conn, "labour_bookings", dict(
+                worker_id=wid, sales_order_id=so["id"], task=f"{product['name']} — {so['code']}",
+                booking_date=bdate, days=days, day_rate=day_rate, total=cost, status="confirmed", created_at=now))
+            execute(self.conn, "UPDATE workers SET available=0 WHERE id=?", (wid,))
+            ship = self._create_sales_shipment(so, product, opt, "Labour visit", w["city"], w["name"], 1,
+                                               eta_date_override=bdate, qty=qty)
+            status, ref, eta_date = "booked", f"Booking #{booking_id} · {ship['tracking_no']}", bdate
+            self._event("WorkerBooked", "worker", wid, f"{w['name']} booked for {days:g} day(s) on {so['code']} ({bdate}).", "info")
+        elif source == "transport":
+            ds = q1(self.conn, "SELECT * FROM delivery_services WHERE id=?", (detail.get("delivery_service_id"),))
+            if not ds:
+                return {"item_id": it["id"], "ok": False, "message": "Delivery service unavailable", "cost": 0.0, "status": "sourcing"}
+            ship = self._create_sales_shipment(so, product, opt, "Pallet freight" if ds["service_type"] == "pallet" else "Van",
+                                               "Central Yard — Manchester", ds["carrier"], int(ds["speed_days"]), qty=qty)
+            status, ref, eta_date = "scheduled", ship["tracking_no"], ship["eta"]
+        else:
+            return {"item_id": it["id"], "ok": False, "message": "Unsupported fulfilment source", "cost": 0.0, "status": "sourcing"}
+        execute(self.conn, "UPDATE sales_order_items SET status=?, option_source=?, option_title=?, cost=?, option=?, ref=? WHERE id=?",
+                (status, source, opt.get("title"), cost, snap, ref, it["id"]))
+        return {"item_id": it["id"], "ok": True, "status": status, "source": source, "title": opt.get("title"),
+                "cost": cost, "ref": ref, "eta": eta_date}
+
+    def fulfil_sales_order(self, order_id, body=None):
+        body = body or {}
+        so = q1(self.conn, "SELECT * FROM sales_orders WHERE id=?", (order_id,))
+        if not so:
+            raise ServiceError("Unknown sales order", 404)
+        if so["status"] in ("fulfilled", "cancelled"):
+            return {"ok": False, "message": f"Sales order is already {so['status']}"}
+        channel = self._channel(so["channel_id"]) or {}
+        choices = body.get("choices") or {}
+        items = q(self.conn, "SELECT * FROM sales_order_items WHERE sales_order_id=? ORDER BY id", (order_id,))
+        results = []
+        total_cost = 0.0
+        awaiting = 0
+        unresolved = 0
+        for it in items:
+            if it["status"] in ("fulfilled", "ordered", "awaiting_approval", "booked", "scheduled"):
+                total_cost += float(it["cost"] or 0)
+                continue
+            product = self._product(it["product_id"])
+            fo = self.fulfilment_options(product["id"], float(it["qty"]), channel.get("id"))
+            eligible = [o for o in fo["options"] if o.get("eligible")]
+            chosen = None
+            want = choices.get(str(it["id"])) or choices.get(it["id"])
+            if want:
+                chosen = next((o for o in eligible if o["id"] == want or o["source"] == want), None)
+            if not chosen:
+                chosen = fo.get("recommended")
+            if not chosen:
+                unresolved += 1
+                results.append({"item_id": it["id"], "ok": False, "message": "No eligible fulfilment option for this quantity — split the order or restock"})
+                continue
+            res = self._execute_fulfilment(so, it, product, channel, chosen)
+            results.append(res)
+            if not res.get("ok"):
+                unresolved += 1
+                continue
+            total_cost += float(res.get("cost") or 0)
+            if res.get("status") == "awaiting_approval":
+                awaiting += 1
+        status = "in_progress" if (awaiting or unresolved) else "fulfilled"
+        margin = round(float(so["subtotal"] or 0) - float(so["channel_fee"] or 0) - round(total_cost, 2), 2)
+        execute(self.conn, """UPDATE sales_orders SET status=?, total_cost=?, margin=?, fulfilled_at=?,
+                              plan=? WHERE id=?""",
+                (status, round(total_cost, 2), margin, engines.now_iso() if status == "fulfilled" else None,
+                 json.dumps({"results": results}), order_id))
+        self._event("SalesOrderFulfilled" if status == "fulfilled" else "SalesOrderInProgress", "sales_order", order_id,
+                    f"{so['code']} {'fulfilled' if status == 'fulfilled' else 'part-fulfilled — awaiting approval'} · cost £{total_cost:,.2f} · margin £{margin:,.2f}.",
+                    "success" if status == "fulfilled" else "warning")
+        self._audit("sales", "sales_order.fulfil", "sales_order", order_id, status)
+        out = self._sales_order_detail(order_id)
+        out["results"] = results
+        out["ok"] = True
+        return out
+
+    # ------------------------------------------------------------------ #
+    # Labour bookings
+    # ------------------------------------------------------------------ #
+    def book_worker(self, worker_id, body):
+        w = q1(self.conn, "SELECT * FROM workers WHERE id=?", (worker_id,))
+        if not w:
+            raise ServiceError("Unknown worker", 404)
+        if not w["available"]:
+            return {"ok": False, "message": f"{w['name']} is currently booked"}
+        task = str(body.get("task") or "General labour booking").strip() or "General labour booking"
+        raw_days = body.get("days")
+        try:
+            days = float(raw_days) if raw_days not in (None, "") else 1.0
+        except (TypeError, ValueError):
+            raise ServiceError("days must be numeric", 422)
+        if days <= 0:
+            raise ServiceError("days must be greater than zero", 422)
+        bdate = body.get("booking_date") or (engines.now_dt() + timedelta(days=1)).date().isoformat()
+        day_rate = float(w["day_rate"])
+        total = round(day_rate * days, 2)
+        bid = insert(self.conn, "labour_bookings", dict(
+            worker_id=worker_id, sales_order_id=body.get("sales_order_id"), task=task, booking_date=bdate,
+            days=days, day_rate=day_rate, total=total, status="confirmed", created_at=engines.now_iso()))
+        execute(self.conn, "UPDATE workers SET available=0 WHERE id=?", (worker_id,))
+        self._event("WorkerBooked", "worker", worker_id, f"{w['name']} booked for {days:g} day(s) — {task} ({bdate}).", "info")
+        self._audit("labour", "worker.book", "worker", worker_id, task)
+        booking = q1(self.conn, """SELECT b.*, w.name AS worker_name, w.trade FROM labour_bookings b
+                                   JOIN workers w ON w.id = b.worker_id WHERE b.id=?""", (bid,))
+        worker = next(x for x in self.list_workers() if x["id"] == worker_id)
+        return {"ok": True, "booking": booking, "worker": worker}
+
+    def release_worker(self, worker_id):
+        w = q1(self.conn, "SELECT * FROM workers WHERE id=?", (worker_id,))
+        if not w:
+            raise ServiceError("Unknown worker", 404)
+        execute(self.conn, "UPDATE workers SET available=1 WHERE id=?", (worker_id,))
+        execute(self.conn, "UPDATE labour_bookings SET status='completed' WHERE worker_id=? AND status='confirmed'", (worker_id,))
+        self._event("WorkerReleased", "worker", worker_id, f"{w['name']} is available again.", "info")
+        self._audit("labour", "worker.release", "worker", worker_id, "")
+        return {"ok": True, "worker": next(x for x in self.list_workers() if x["id"] == worker_id)}

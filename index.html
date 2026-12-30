@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Supply Chain — Management System</title>
+<meta name="description" content="AI Supply Chain Management System: all-commerce procurement, fulfilment, inventory, logistics, labour and digital twin — explainable and policy-governed.">
+<style>
+:root{--bg:#060a13;--surface:#0f1829;--line:rgba(148,163,184,.16);--text:#e9eefb;--muted:#8b9cba;--faint:#5e6f8f;--cyan:#22d3ee;--emerald:#34d399;--violet:#8b5cf6;--grad:linear-gradient(135deg,#22d3ee,#34d399);--gradv:linear-gradient(135deg,#8b5cf6,#22d3ee)}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,sans-serif;color:var(--text);font-size:15px;line-height:1.55;-webkit-font-smoothing:antialiased;background:radial-gradient(1000px 560px at 95% -8%,rgba(139,92,246,.2),transparent 60%),radial-gradient(800px 460px at -5% 0%,rgba(34,211,238,.14),transparent 55%),var(--bg);min-height:100vh}
+.wrap{max-width:860px;margin:0 auto;padding:26px 16px 60px}
+.hero{padding:26px 22px;border-radius:26px;background:linear-gradient(150deg,rgba(34,211,238,.16),rgba(139,92,246,.13) 48%,rgba(15,24,41,.65) 82%),var(--surface);border:1px solid rgba(34,211,238,.24);position:relative;overflow:hidden}
+.hero::after{content:"";position:absolute;width:260px;height:260px;right:-80px;top:-110px;border-radius:50%;background:radial-gradient(circle,rgba(139,92,246,.36),transparent 68%);pointer-events:none}
+.eyebrow{font-size:10.5px;letter-spacing:.12em;text-transform:uppercase;color:#67e8f9;font-weight:800;display:flex;align-items:center;gap:6px}
+.eyebrow i{width:6px;height:6px;border-radius:99px;background:var(--emerald)}
+h1{font-size:34px;line-height:1.06;letter-spacing:-.035em;margin:10px 0 8px;font-weight:780}
+.hero p{margin:0;color:#b9c7de;font-size:14px;max-width:62ch}
+.pills{display:flex;flex-wrap:wrap;gap:6px;margin-top:14px}
+.pill{display:inline-flex;align-items:center;gap:5px;font-size:10.5px;font-weight:750;padding:3px 9px;border-radius:99px;border:1px solid rgba(148,163,184,.2);background:rgba(255,255,255,.04);color:#bfcce3;white-space:nowrap}
+.pill.ok{color:#6ee7b7;border-color:rgba(52,211,153,.3);background:rgba(52,211,153,.1)}
+.pill.cy{color:#67e8f9;border-color:rgba(34,211,238,.3);background:rgba(34,211,238,.1)}
+.pill.vi{color:#c4b5fd;border-color:rgba(139,92,246,.32);background:rgba(139,92,246,.12)}
+.cta{display:flex;flex-wrap:wrap;gap:10px;margin-top:18px}
+a.btn{display:inline-flex;align-items:center;gap:7px;padding:11px 16px;border-radius:13px;font-size:13.5px;font-weight:750;text-decoration:none;background:var(--grad);color:#041018;box-shadow:0 12px 26px -14px rgba(34,211,238,.75);transition:transform .15s ease}
+a.btn:hover{transform:translateY(-1px)}
+a.btn.ghost{background:rgba(255,255,255,.04);color:var(--text);border:1px solid var(--line);box-shadow:none}
+a.btn.violet{background:var(--gradv);color:#fff}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;margin-top:16px}
+.card{padding:16px;border-radius:18px;background:linear-gradient(180deg,rgba(255,255,255,.045),rgba(255,255,255,.012)),var(--surface);border:1px solid var(--line);box-shadow:0 18px 40px -24px rgba(0,0,0,.85)}
+.card h3{font-size:14px;margin:0 0 6px;letter-spacing:-.01em}
+.card p{margin:0;color:var(--muted);font-size:12.5px}
+.card .tag{display:inline-block;font-size:9.5px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;color:#67e8f9;margin-bottom:6px}
+pre{margin:12px 0 0;padding:12px 14px;border-radius:14px;background:rgba(4,9,20,.7);border:1px solid var(--line);overflow-x:auto;font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:11.5px;line-height:1.65;color:#c8d8f2}
+footer{margin-top:22px;text-align:center;font-size:11px;color:var(--faint)}
+h2.sec{font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--faint);margin:26px 2px 10px;font-weight:750}
+.ws{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px}
+.ws div{padding:9px 11px;border-radius:12px;background:rgba(255,255,255,.03);border:1px solid var(--line);font-size:12px;color:#cbd6ec}
+.ws div b{display:block;font-size:12.5px;color:var(--text);margin-bottom:1px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="hero">
+    <div class="eyebrow"><i></i>AI Supply Chain · Management System · v1.1.0</div>
+    <h1>One supply chain for every kind of commerce.</h1>
+    <p>From a bricklayer's day rate to a sandwich platter, a software licence, a marketplace order or a pallet of steel — AI Supply Chain finds the best source, prices the true landed cost, enforces policy, and keeps stock, deliveries and crews moving. Explainable at every step, governed by humans on anything that spends money.</p>
+    <div class="pills">
+      <span class="pill ok">114 Python tests</span>
+      <span class="pill ok">70 in-app checks</span>
+      <span class="pill cy">52 REST endpoints</span>
+      <span class="pill vi">12 workspaces</span>
+      <span class="pill">27 tables</span>
+      <span class="pill">0 dependencies</span>
+      <span class="pill">Python stdlib + SQLite</span>
+    </div>
+    <div class="cta">
+      <a class="btn" href="dist/ascm-panel.html">▶ Open the app (offline build)</a>
+      <a class="btn violet" href="dist/ascm-public-report.html">Public report</a>
+      <a class="btn ghost" href="docs/PUBLIC_REPORT.md">Report (Markdown)</a>
+      <a class="btn ghost" href="README.md">README / developer guide</a>
+    </div>
+  </header>
+
+  <h2 class="sec">What it does</h2>
+  <div class="grid">
+    <div class="card"><span class="tag">All commerce</span><h3>Any product, any channel</h3><p>Local shop / POS, online store, Amazon FBA and seller-fulfilled, eBay, Etsy, wholesale, trade counter, phone and food-delivery app. Physical goods, materials, food, digital, labour and transport services.</p></div>
+    <div class="card"><span class="tag">Fulfilment engine</span><h3>Stock · supplier · dropship · marketplace · digital · labour · transport</h3><p>Every option scored on cost, speed, quality, risk and sustainability — with cold-chain and shelf-life rules for food, skill and certification checks for labour, instant delivery for digital, and channel fees for true margin.</p></div>
+    <div class="card"><span class="tag">Procurement</span><h3>Requirement → governed purchase</h3><p>Seven-agent pipeline: matching → discovery → quality → landed cost → risk → recommendation. Reverse auction for RFQs, policy-gated approvals, and a full audit trail.</p></div>
+    <div class="card"><span class="tag">Inventory &amp; delivery</span><h3>Self-restocking &amp; multi-stop routing</h3><p>EOQ replenishment proposals with five automation modes, auto-approval ceilings and daily caps; shipments with CO₂, route optimiser, labour visits and digital deliveries.</p></div>
+    <div class="card"><span class="tag">Labour &amp; services</span><h3>Vetted crews, booked in one tap</h3><p>Worker pool with skills, cards (CSCS, JIB, Driving Licence, Food Hygiene…), day rates and ratings. Certified-only matching; booked workers are blocked from other quotes.</p></div>
+    <div class="card"><span class="tag">Resilience</span><h3>Digital twin &amp; fleet</h3><p>Supplier failure, route disruption, demand spike and price-shock simulations with exposure, resilience score, timeline and mitigation playbook. Robot fleet with safety guards, IoT devices and adaptive comms.</p></div>
+  </div>
+
+  <h2 class="sec">Twelve workspaces</h2>
+  <div class="ws">
+    <div><b>Overview</b>KPIs &amp; AI pipeline</div>
+    <div><b>Procure</b>Agent analysis</div>
+    <div><b>Reverse auction</b>Live bids &amp; award</div>
+    <div><b>Commerce</b>Any-channel fulfilment</div>
+    <div><b>Suppliers</b>Supply base</div>
+    <div><b>Labour &amp; services</b>Worker pool</div>
+    <div><b>Inventory</b>Self-restocking</div>
+    <div><b>Logistics</b>Shipments &amp; routes</div>
+    <div><b>Robotics &amp; comms</b>Fleet, IoT, protocols</div>
+    <div><b>Digital twin</b>Disruption simulator</div>
+    <div><b>Governance</b>Policies, audit, IP</div>
+    <div><b>Public report</b>In-app report</div>
+  </div>
+
+  <h2 class="sec">Run it locally</h2>
+  <div class="card">
+    <p>No third-party packages. Python 3 + SQLite only. The front end also runs fully offline in any browser using the identical in-browser demo engine.</p>
+<pre>cd backend
+python3 run.py --port 8787 --reset        # live API + app at http://127.0.0.1:8787
+python3 -m unittest discover -s tests     # 114 tests — engines, service, commerce, HTTP
+
+python3 tools/export_demo.py              # regenerate offline demo data
+python3 ../tools/build_panel.py           # rebuild offline panel + standalone report</pre>
+  </div>
+
+  <footer>AI Supply Chain Management System · public repo · not legal, tax or procurement advice · demo data is synthetic</footer>
+</div>
+</body>
+</html>

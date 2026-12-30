@@ -1,0 +1,472 @@
+"""SQLite persistence layer: schema, connection helpers, lightweight queries."""
+from __future__ import annotations
+
+import os
+import sqlite3
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS suppliers (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    category TEXT NOT NULL,
+    city TEXT,
+    region TEXT,
+    country TEXT DEFAULT 'UK',
+    lat REAL,
+    lon REAL,
+    rating REAL DEFAULT 4.0,
+    on_time_rate REAL DEFAULT 0.9,
+    quality_score REAL DEFAULT 0.9,
+    risk_score REAL DEFAULT 0.1,
+    preferred INTEGER DEFAULT 0,
+    banned INTEGER DEFAULT 0,
+    lead_time_days INTEGER DEFAULT 3,
+    delivery INTEGER DEFAULT 1,
+    pickup INTEGER DEFAULT 1,
+    certifications TEXT DEFAULT '[]',
+    sustainability REAL DEFAULT 0.5,
+    monthly_capacity_units INTEGER DEFAULT 1000,
+    contact TEXT,
+    since TEXT
+);
+
+CREATE TABLE IF NOT EXISTS products (
+    id INTEGER PRIMARY KEY,
+    sku TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    category TEXT NOT NULL,
+    unit TEXT NOT NULL,
+    brand TEXT,
+    spec TEXT DEFAULT '{}',
+    certifications TEXT DEFAULT '[]',
+    description TEXT,
+    substitutes_for TEXT DEFAULT '[]',
+    commerce_type TEXT DEFAULT 'materials',
+    shelf_life_days INTEGER,
+    cold_chain INTEGER DEFAULT 0,
+    instant INTEGER DEFAULT 0,
+    service_skill TEXT,
+    required_certs TEXT DEFAULT '[]',
+    marketplace_ok INTEGER DEFAULT 0,
+    sale_price REAL
+);
+
+CREATE TABLE IF NOT EXISTS offers (
+    id INTEGER PRIMARY KEY,
+    supplier_id INTEGER NOT NULL REFERENCES suppliers(id),
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    unit_price REAL NOT NULL,
+    currency TEXT DEFAULT 'GBP',
+    stock_qty REAL NOT NULL,
+    min_order_qty REAL DEFAULT 1,
+    lead_time_days INTEGER DEFAULT 3,
+    delivery_cost REAL DEFAULT 0,
+    delivery_days INTEGER DEFAULT 1,
+    tax_rate REAL DEFAULT 0.2,
+    duty_rate REAL DEFAULT 0,
+    insurance_rate REAL DEFAULT 0.004,
+    handling_fee REAL DEFAULT 0,
+    discount_pct REAL DEFAULT 0,
+    discount_min_qty REAL DEFAULT 0,
+    quality_score REAL DEFAULT 0.9,
+    delivery_available INTEGER DEFAULT 1,
+    cold_chain INTEGER DEFAULT 0,
+    valid_until TEXT
+);
+
+CREATE TABLE IF NOT EXISTS projects (
+    id INTEGER PRIMARY KEY,
+    code TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT,
+    status TEXT DEFAULT 'active',
+    site_address TEXT,
+    lat REAL,
+    lon REAL,
+    deadline TEXT,
+    budget REAL,
+    priority TEXT DEFAULT 'medium',
+    created_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS requirements (
+    id INTEGER PRIMARY KEY,
+    project_id INTEGER REFERENCES projects(id),
+    product_id INTEGER REFERENCES products(id),
+    qty REAL NOT NULL,
+    required_by TEXT,
+    max_unit_price REAL,
+    min_quality REAL DEFAULT 0.8,
+    priority TEXT DEFAULT 'medium',
+    status TEXT DEFAULT 'open',
+    notes TEXT,
+    created_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS rfqs (
+    id INTEGER PRIMARY KEY,
+    code TEXT UNIQUE,
+    requirement_id INTEGER REFERENCES requirements(id),
+    project_id INTEGER REFERENCES projects(id),
+    product_id INTEGER REFERENCES products(id),
+    qty REAL NOT NULL,
+    target_delivery TEXT,
+    status TEXT DEFAULT 'open',
+    awarded_bid_id INTEGER,
+    awarded_supplier_id INTEGER,
+    created_at TEXT,
+    closed_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS bids (
+    id INTEGER PRIMARY KEY,
+    rfq_id INTEGER NOT NULL REFERENCES rfqs(id),
+    supplier_id INTEGER NOT NULL REFERENCES suppliers(id),
+    offer_id INTEGER REFERENCES offers(id),
+    product_id INTEGER REFERENCES products(id),
+    unit_price REAL NOT NULL,
+    qty REAL NOT NULL,
+    lead_time_days INTEGER,
+    delivery_cost REAL,
+    delivery_days INTEGER,
+    quality_score REAL,
+    match_level TEXT DEFAULT 'EXACT',
+    landed_total REAL,
+    landed_breakdown TEXT DEFAULT '{}',
+    status TEXT DEFAULT 'received',
+    notes TEXT,
+    submitted_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS orders (
+    id INTEGER PRIMARY KEY,
+    po_number TEXT UNIQUE,
+    rfq_id INTEGER,
+    bid_id INTEGER,
+    requirement_id INTEGER,
+    project_id INTEGER,
+    supplier_id INTEGER,
+    product_id INTEGER,
+    qty REAL,
+    unit_price REAL,
+    landed_cost REAL,
+    landed_breakdown TEXT DEFAULT '{}',
+    match_level TEXT DEFAULT 'EXACT',
+    status TEXT DEFAULT 'approved',
+    approval_required INTEGER DEFAULT 0,
+    approved_by TEXT,
+    created_at TEXT,
+    eta TEXT,
+    received_at TEXT,
+    notes TEXT
+);
+
+CREATE TABLE IF NOT EXISTS inventory (
+    id INTEGER PRIMARY KEY,
+    product_id INTEGER REFERENCES products(id),
+    warehouse TEXT,
+    lat REAL,
+    lon REAL,
+    on_hand REAL DEFAULT 0,
+    reserved REAL DEFAULT 0,
+    reorder_point REAL DEFAULT 0,
+    safety_stock REAL DEFAULT 0,
+    max_stock REAL DEFAULT 0,
+    unit_cost REAL DEFAULT 0,
+    avg_daily_usage REAL DEFAULT 0,
+    lead_time_days INTEGER DEFAULT 3,
+    expiration TEXT,
+    updated_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS stock_movements (
+    id INTEGER PRIMARY KEY,
+    inventory_id INTEGER REFERENCES inventory(id),
+    type TEXT,
+    qty REAL,
+    reference TEXT,
+    reason TEXT,
+    created_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS shipments (
+    id INTEGER PRIMARY KEY,
+    tracking_no TEXT,
+    order_id INTEGER REFERENCES orders(id),
+    supplier_id INTEGER,
+    project_id INTEGER,
+    carrier TEXT,
+    mode TEXT,
+    origin TEXT,
+    destination TEXT,
+    status TEXT DEFAULT 'in_transit',
+    distance_km REAL DEFAULT 0,
+    weight_kg REAL DEFAULT 0,
+    cost REAL DEFAULT 0,
+    co2_kg REAL DEFAULT 0,
+    progress REAL DEFAULT 0,
+    eta TEXT,
+    delay_reason TEXT,
+    created_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS robots (
+    id INTEGER PRIMARY KEY,
+    code TEXT UNIQUE,
+    name TEXT,
+    model TEXT,
+    sector TEXT,
+    status TEXT DEFAULT 'idle',
+    battery REAL DEFAULT 100,
+    health REAL DEFAULT 1.0,
+    location TEXT,
+    lat REAL,
+    lon REAL,
+    capabilities TEXT DEFAULT '[]',
+    current_task TEXT,
+    comms TEXT,
+    last_seen TEXT
+);
+
+CREATE TABLE IF NOT EXISTS robot_tasks (
+    id INTEGER PRIMARY KEY,
+    robot_id INTEGER REFERENCES robots(id),
+    task TEXT,
+    project_id INTEGER,
+    priority TEXT DEFAULT 'medium',
+    status TEXT DEFAULT 'assigned',
+    created_at TEXT,
+    completed_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS devices (
+    id INTEGER PRIMARY KEY,
+    code TEXT UNIQUE,
+    name TEXT,
+    kind TEXT,
+    protocol TEXT,
+    status TEXT DEFAULT 'online',
+    location TEXT,
+    last_reading TEXT,
+    battery REAL
+);
+
+CREATE TABLE IF NOT EXISTS protocols (
+    id INTEGER PRIMARY KEY,
+    name TEXT,
+    layer TEXT DEFAULT 'link',
+    family TEXT,
+    range_class TEXT,
+    bandwidth_mbps REAL,
+    latency_ms REAL,
+    reliability REAL,
+    energy REAL,
+    cost REAL,
+    environments TEXT DEFAULT '["any"]',
+    maturity TEXT DEFAULT 'production',
+    available INTEGER DEFAULT 1,
+    notes TEXT
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY,
+    type TEXT,
+    aggregate_type TEXT,
+    aggregate_id INTEGER,
+    severity TEXT DEFAULT 'info',
+    message TEXT,
+    payload TEXT DEFAULT '{}',
+    created_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS policies (
+    key TEXT PRIMARY KEY,
+    value TEXT,
+    label TEXT,
+    description TEXT,
+    kind TEXT DEFAULT 'number'
+);
+
+CREATE TABLE IF NOT EXISTS approvals (
+    id INTEGER PRIMARY KEY,
+    order_id INTEGER REFERENCES orders(id),
+    reason TEXT,
+    status TEXT DEFAULT 'pending',
+    requested_by TEXT,
+    decided_by TEXT,
+    decided_at TEXT,
+    notes TEXT,
+    created_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id INTEGER PRIMARY KEY,
+    actor TEXT,
+    action TEXT,
+    entity_type TEXT,
+    entity_id INTEGER,
+    detail TEXT,
+    created_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS ip_registry (
+    id INTEGER PRIMARY KEY,
+    technology TEXT,
+    category TEXT,
+    maturity TEXT,
+    ip_status TEXT,
+    reference TEXT,
+    notes TEXT
+);
+
+CREATE TABLE IF NOT EXISTS channels (
+    id INTEGER PRIMARY KEY,
+    code TEXT UNIQUE,
+    name TEXT,
+    kind TEXT,
+    fee_pct REAL DEFAULT 0,
+    description TEXT,
+    enabled INTEGER DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS marketplace_offers (
+    id INTEGER PRIMARY KEY,
+    marketplace TEXT,
+    seller TEXT,
+    product_id INTEGER REFERENCES products(id),
+    title TEXT,
+    price REAL,
+    shipping_cost REAL DEFAULT 0,
+    delivery_days INTEGER DEFAULT 1,
+    stock_qty INTEGER DEFAULT 50,
+    rating REAL DEFAULT 4.5,
+    reviews INTEGER DEFAULT 0,
+    fast INTEGER DEFAULT 0,
+    cold_chain INTEGER DEFAULT 0,
+    active INTEGER DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS workers (
+    id INTEGER PRIMARY KEY,
+    name TEXT,
+    trade TEXT,
+    skills TEXT DEFAULT '[]',
+    certifications TEXT DEFAULT '[]',
+    day_rate REAL,
+    rating REAL DEFAULT 4.5,
+    on_time_rate REAL DEFAULT 0.93,
+    city TEXT,
+    lat REAL,
+    lon REAL,
+    available INTEGER DEFAULT 1,
+    radius_km REAL DEFAULT 40,
+    completed_jobs INTEGER DEFAULT 0,
+    notes TEXT
+);
+
+CREATE TABLE IF NOT EXISTS delivery_services (
+    id INTEGER PRIMARY KEY,
+    name TEXT,
+    service_type TEXT,
+    carrier TEXT,
+    base_cost REAL,
+    per_km REAL DEFAULT 0,
+    speed_days INTEGER DEFAULT 1,
+    co2_per_km REAL DEFAULT 0.3,
+    capacity_kg REAL DEFAULT 100,
+    cold_chain INTEGER DEFAULT 0,
+    available INTEGER DEFAULT 1,
+    notes TEXT
+);
+
+CREATE TABLE IF NOT EXISTS labour_bookings (
+    id INTEGER PRIMARY KEY,
+    worker_id INTEGER REFERENCES workers(id),
+    sales_order_id INTEGER,
+    task TEXT,
+    booking_date TEXT,
+    days REAL DEFAULT 1,
+    day_rate REAL,
+    total REAL,
+    status TEXT DEFAULT 'confirmed',
+    created_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sales_orders (
+    id INTEGER PRIMARY KEY,
+    code TEXT UNIQUE,
+    channel_id INTEGER REFERENCES channels(id),
+    customer_name TEXT,
+    customer_type TEXT DEFAULT 'consumer',
+    status TEXT DEFAULT 'sourcing',
+    priority TEXT DEFAULT 'medium',
+    subtotal REAL DEFAULT 0,
+    channel_fee REAL DEFAULT 0,
+    total_cost REAL DEFAULT 0,
+    margin REAL DEFAULT 0,
+    note TEXT,
+    plan TEXT DEFAULT '{}',
+    created_at TEXT,
+    fulfilled_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sales_order_items (
+    id INTEGER PRIMARY KEY,
+    sales_order_id INTEGER REFERENCES sales_orders(id),
+    product_id INTEGER REFERENCES products(id),
+    qty REAL,
+    unit_price REAL,
+    status TEXT DEFAULT 'sourcing',
+    option_source TEXT,
+    option_title TEXT,
+    cost REAL,
+    option TEXT DEFAULT '{}',
+    ref TEXT,
+    created_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_offers_product ON offers(product_id);
+CREATE INDEX IF NOT EXISTS idx_mp_product ON marketplace_offers(product_id);
+CREATE INDEX IF NOT EXISTS idx_so_items ON sales_order_items(sales_order_id);
+CREATE INDEX IF NOT EXISTS idx_bids_rfq ON bids(rfq_id);
+CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at);
+CREATE INDEX IF NOT EXISTS idx_stock_movements_inv ON stock_movements(inventory_id);
+"""
+
+
+def connect(path: str) -> sqlite3.Connection:
+    """Open a connection. Use ':memory:' for an ephemeral database."""
+    if path != ":memory:":
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    conn = sqlite3.connect(path, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def init_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(SCHEMA)
+    conn.commit()
+
+
+def q(conn: sqlite3.Connection, sql: str, params=()) -> list[dict]:
+    return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+
+def q1(conn: sqlite3.Connection, sql: str, params=()):
+    row = conn.execute(sql, params).fetchone()
+    return dict(row) if row is not None else None
+
+
+def execute(conn: sqlite3.Connection, sql: str, params=()) -> sqlite3.Cursor:
+    cur = conn.execute(sql, params)
+    conn.commit()
+    return cur
+
+
+def insert(conn: sqlite3.Connection, table: str, row: dict) -> int:
+    cols = ", ".join(row.keys())
+    marks = ", ".join(["?"] * len(row))
+    cur = conn.execute(f"INSERT INTO {table} ({cols}) VALUES ({marks})", list(row.values()))
+    conn.commit()
+    return cur.lastrowid

@@ -1,0 +1,586 @@
+"""Pure decision engines. No database access here so every rule is unit-testable.
+
+Engines:
+  * spec matching & substitution classification
+  * total landed cost
+  * multi-criteria supplier scoring + explainability
+  * policy-based approval engine
+  * inventory economics (EOQ, reorder, forecasting)
+  * route optimisation and CO2 estimation
+  * adaptive communications protocol selection
+"""
+from __future__ import annotations
+
+import json
+import math
+from datetime import date, datetime, timedelta, timezone
+from typing import Any
+
+from .geo import haversine_km
+
+# --------------------------------------------------------------------------- #
+# Time helpers
+# --------------------------------------------------------------------------- #
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def now_dt() -> datetime:
+    return datetime.now(timezone.utc).replace(microsecond=0)
+
+
+def days_from_now(n: int) -> str:
+    return (now_dt() + timedelta(days=n)).isoformat()
+
+
+def today_date() -> date:
+    return now_dt().date()
+
+
+def parse_date(value: Any) -> date | None:
+    if not value:
+        return None
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).date()
+    except ValueError:
+        try:
+            return date.fromisoformat(str(value)[:10])
+        except ValueError:
+            return None
+
+
+def jloads(value: Any, default: Any = None):
+    if value is None or value == "":
+        return default if default is not None else []
+    if isinstance(value, (list, dict)):
+        return value
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError):
+        return default if default is not None else []
+
+
+# --------------------------------------------------------------------------- #
+# 1. Specification matching & substitution
+# --------------------------------------------------------------------------- #
+
+MATCH_LEVELS = [
+    "EXACT",
+    "COMPATIBLE",
+    "APPROVED_SUBSTITUTE",
+    "POSSIBLE_SUBSTITUTE",
+    "INCOMPATIBLE",
+]
+
+# Attributes where a larger candidate value satisfies a lower requirement.
+HIGHER_IS_BETTER = (
+    "dim_mm", "strength_rank", "strength_class", "grade_rank", "length_m",
+    "wattage", "diameter_mm", "conductor_mm2", "thickness_mm", "width_mm",
+    "depth_mm", "width_mm_alt", "size_mm", "pack_qty", "pack_kg",
+)
+
+
+def classify_match(req_product: dict, cand_product: dict) -> str:
+    """Classify how well a candidate product satisfies the required product.
+
+    EXACT                – same product record
+    COMPATIBLE           – same category and every numeric requirement is met or exceeded
+    APPROVED_SUBSTITUTE  – explicitly listed as an approved substitute
+    POSSIBLE_SUBSTITUTE  – same category but does not dominate every attribute (needs approval)
+    INCOMPATIBLE         – different category and not an approved substitute
+    """
+    if int(req_product["id"]) == int(cand_product["id"]):
+        return "EXACT"
+    subs_for = [int(x) for x in jloads(cand_product.get("substitutes_for"), [])]
+    if int(req_product["id"]) in subs_for:
+        return "APPROVED_SUBSTITUTE"
+    if req_product.get("category") != cand_product.get("category"):
+        return "INCOMPATIBLE"
+    req_spec = jloads(req_product.get("spec"), {})
+    cand_spec = jloads(cand_product.get("spec"), {})
+    numeric_keys = [k for k in req_spec if k in HIGHER_IS_BETTER and isinstance(req_spec[k], (int, float))]
+    if not numeric_keys:
+        return "POSSIBLE_SUBSTITUTE"
+    for key in numeric_keys:
+        cv = cand_spec.get(key, 0)
+        if not isinstance(cv, (int, float)) or cv < req_spec[key]:
+            return "POSSIBLE_SUBSTITUTE"
+    return "COMPATIBLE"
+
+
+# --------------------------------------------------------------------------- #
+# 2. Total landed cost
+# --------------------------------------------------------------------------- #
+
+DEFAULT_ASSUMPTIONS = {
+    "delay_cost_rate_per_day": 0.01,   # 1% of goods value per expected delay day
+    "storage_rate_per_day": 0.0008,    # 0.08% of goods value per early-arrival day
+    "expected_delay_multiplier": 2.0,
+}
+
+
+def expected_delay_days(supplier: dict, lead_time_days: float) -> float:
+    return round(max(0.0, (1.0 - float(supplier.get("on_time_rate", 0.9))) * float(lead_time_days) * 2.0), 2)
+
+
+def landed_cost(offer: dict, supplier: dict, qty: float, required_by: str | None = None,
+                today: date | None = None) -> dict:
+    """Total landed cost with a full, human-readable breakdown.
+
+    TLC = goods (after volume discount) + delivery + tax + duty + insurance
+          + handling + expected-delay risk cost + early-arrival storage cost
+    """
+    today = today or today_date()
+    unit_price = float(offer["unit_price"])
+    qty = float(qty)
+
+    discount_pct = 0.0
+    disc_min = float(offer.get("discount_min_qty") or 0)
+    if disc_min > 0 and qty >= disc_min:
+        discount_pct = float(offer.get("discount_pct") or 0)
+
+    gross_goods = qty * unit_price
+    goods = gross_goods * (1.0 - discount_pct)
+    delivery = float(offer.get("delivery_cost") or 0) if offer.get("delivery_available", 1) else 0.0
+    tax = (goods + delivery) * float(offer.get("tax_rate") or 0)
+    duty = goods * float(offer.get("duty_rate") or 0)
+    insurance = goods * float(offer.get("insurance_rate") or 0)
+    handling = float(offer.get("handling_fee") or 0)
+
+    delay_days = expected_delay_days(supplier, offer.get("lead_time_days", 0))
+    risk_cost = goods * DEFAULT_ASSUMPTIONS["delay_cost_rate_per_day"] * delay_days
+
+    eta_days = int(offer.get("lead_time_days") or 0) + int(offer.get("delivery_days") or 0)
+    early_days = 0
+    req = parse_date(required_by)
+    if req:
+        eta_date = today + timedelta(days=eta_days)
+        early_days = max(0, (req - eta_date).days)
+    storage_cost = goods * DEFAULT_ASSUMPTIONS["storage_rate_per_day"] * early_days
+
+    total = goods + delivery + tax + duty + insurance + handling + risk_cost + storage_cost
+    return {
+        "qty": qty,
+        "unit_price": round(unit_price, 2),
+        "discount_pct": round(discount_pct, 4),
+        "goods": round(goods, 2),
+        "delivery": round(delivery, 2),
+        "tax": round(tax, 2),
+        "duty": round(duty, 2),
+        "insurance": round(insurance, 2),
+        "handling": round(handling, 2),
+        "risk": round(risk_cost, 2),
+        "storage": round(storage_cost, 2),
+        "total": round(total, 2),
+        "landed_unit": round(total / qty, 2) if qty else 0.0,
+        "eta_days": eta_days,
+        "expected_delay_days": delay_days,
+        "early_days": early_days,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# 3. Multi-criteria scoring
+# --------------------------------------------------------------------------- #
+
+SCORE_WEIGHTS = {
+    "cost": 0.40,
+    "quality": 0.15,
+    "lead_time": 0.12,
+    "reliability": 0.12,
+    "risk": 0.08,
+    "sustainability": 0.06,
+    "proximity": 0.03,
+    "preference": 0.04,
+}
+
+SCORE_LABELS = {
+    "cost": "Landed cost efficiency",
+    "quality": "Quality",
+    "lead_time": "Lead time",
+    "reliability": "On-time reliability",
+    "risk": "Risk (inverse)",
+    "sustainability": "Sustainability",
+    "proximity": "Proximity",
+    "preference": "Preferred supplier",
+}
+
+
+def score_candidates(candidates: list[dict], weights: dict | None = None,
+                     due_days: int | None = None) -> list[dict]:
+    """Score feasible candidates in-place (adds score, score_components) and sort.
+
+    Expected candidate keys: feasible(bool), excluded_reason, landed{total}, eta_days,
+    quality_score, supplier{}, distance_km.
+
+    ``due_days`` is the time available until the requirement is needed. When given,
+    arriving on time scores 1.0 and only lateness is penalised; without it, speed is
+    rewarded relative to the fastest option.
+    """
+    weights = weights or SCORE_WEIGHTS
+    feasible = [c for c in candidates if not c.get("excluded_reason")]
+    if not feasible:
+        return sorted(candidates, key=lambda c: c.get("landed", {}).get("total", float("inf")))
+    min_landed = min(c["landed"]["total"] for c in feasible if c["landed"]["total"] > 0)
+    min_eta = min(c["eta_days"] for c in feasible)
+
+    for c in feasible:
+        s, o = c["supplier"], c["offer"]
+        landed = c["landed"]["total"]
+        if due_days is not None:
+            if c["eta_days"] <= due_days:
+                lead_score = 1.0
+            else:
+                lead_score = max(0.0, 1.0 - (c["eta_days"] - due_days) / max(float(due_days), 1.0))
+        else:
+            lead_score = (min_eta / c["eta_days"]) if c["eta_days"] > 0 else 1.0
+        comp = {
+            "cost": (min_landed / landed) if landed > 0 else 0.0,
+            "quality": float(c.get("quality_score", o.get("quality_score", 0.9))),
+            "lead_time": lead_score,
+            "reliability": float(s.get("on_time_rate", 0.9)),
+            "risk": max(0.0, 1.0 - float(s.get("risk_score", 0.1))),
+            "sustainability": float(s.get("sustainability", 0.5)),
+            "proximity": max(0.0, 1.0 - float(c.get("distance_km") or 0) / 250.0),
+            "preference": 1.0 if s.get("preferred") else 0.0,
+        }
+        score = sum(weights[k] * comp[k] for k in weights)
+        c["score_components"] = {k: round(v, 4) for k, v in comp.items()}
+        c["score"] = round(score, 4)
+
+    for c in candidates:
+        if c.get("excluded_reason"):
+            c["score"] = 0.0
+            c.setdefault("score_components", {})
+    return sorted(candidates, key=lambda c: c.get("score", 0.0), reverse=True)
+
+
+def explain_recommendation(best: dict, candidates: list[dict]) -> list[str]:
+    """Deterministic, human-readable rationale for the top-ranked candidate."""
+    bullets: list[str] = []
+    feasible = [c for c in candidates if not c.get("excluded_reason")]
+    cheapest = min(feasible, key=lambda c: c["landed"]["total"]) if feasible else None
+    fastest = min(feasible, key=lambda c: c["eta_days"]) if feasible else None
+    s = best["supplier"]
+    landed = best["landed"]
+    if cheapest:
+        diff = landed["total"] - cheapest["landed"]["total"]
+        if diff <= 0.01:
+            bullets.append(f"Lowest total landed cost: £{landed['total']:,.2f}.")
+        else:
+            bullets.append(
+                f"£{diff:,.2f} above the cheapest landed option (£{cheapest['landed']['total']:,.2f} from {cheapest['supplier']['name']}), "
+                f"but wins on quality, reliability and risk."
+            )
+    product = best.get("product") or {}
+    bullets.append(
+        f"Specification: {str(best.get('match_level', 'EXACT')).replace('_', ' ').title()} — "
+        f"{product.get('name', 'selected product')} ({product.get('sku', 'n/a')})."
+    )
+    bullets.append(
+        f"{s['name']} — {int(round(s['on_time_rate'] * 100))}% on-time, quality {best['quality_score']:.2f}, "
+        f"risk score {s['risk_score']:.2f}."
+    )
+    lead_days = best["offer"].get("lead_time_days", 0) if isinstance(best.get("offer"), dict) else best.get("lead_time_days", 0)
+    del_days = best["offer"].get("delivery_days", 0) if isinstance(best.get("offer"), dict) else best.get("delivery_days", 0)
+    bullets.append(
+        f"Arrives in {best['eta_days']} day(s) via {lead_days}d lead + "
+        f"{del_days}d delivery; supplier is {best['distance_km']:.1f} km away."
+    )
+    if fastest and fastest is not best:
+        bullets.append(
+            f"Fastest option was {fastest['supplier']['name']} at {fastest['eta_days']} day(s)."
+        )
+    if landed.get("discount_pct"):
+        bullets.append(f"Volume discount applied: {landed['discount_pct'] * 100:.0f}%.")
+    weights_txt = ", ".join(f"{k} {int(v * 100)}%" for k, v in SCORE_WEIGHTS.items())
+    bullets.append(f"Composite score {best['score']:.3f} (weights: {weights_txt}).")
+    return bullets
+
+
+# --------------------------------------------------------------------------- #
+# 4. Policy / approval engine
+# --------------------------------------------------------------------------- #
+
+def as_bool(value, default=False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+def evaluate_policy(total: float, supplier: dict, match_level: str, policies: dict,
+                    today_spend: float = 0.0) -> dict:
+    """Return decision AUTO_APPROVED | APPROVAL_REQUIRED | BLOCKED with rule checks."""
+    auto_limit = float(policies.get("auto_approve_limit", 250))
+    max_order = float(policies.get("max_order_value", 25000))
+    daily_cap = float(policies.get("max_daily_spend", 10000))
+    require_preferred = as_bool(policies.get("require_approved_suppliers", True))
+    max_risk = float(policies.get("max_supplier_risk", 0.30))
+    allow_sub = as_bool(policies.get("allow_substitution", True))
+
+    checks = []
+    blocked = False
+    approval = False
+
+    def check(rule: str, passed: bool, detail: str):
+        checks.append({"rule": rule, "passed": bool(passed), "detail": detail})
+
+    banned = bool(supplier.get("banned"))
+    check("supplier_not_blocked", not banned,
+          "Supplier is on the blocked list" if banned else "Supplier is not on the blocked list")
+    if banned:
+        blocked = True
+
+    ok = total <= max_order
+    check("max_order_value", ok, f"£{total:,.2f} vs maximum order £{max_order:,.0f}")
+    if not ok:
+        blocked = True
+
+    spend_after = today_spend + total
+    ok = spend_after <= daily_cap
+    check("daily_spend_cap", ok, f"£{spend_after:,.2f} of £{daily_cap:,.0f} daily cap")
+    if not ok:
+        approval = True
+
+    ok = total <= auto_limit
+    check("auto_approve_threshold", ok, f"£{total:,.2f} vs auto-approval limit £{auto_limit:,.0f}")
+    if not ok:
+        approval = True
+
+    risk = float(supplier.get("risk_score", 0.1))
+    ok = risk <= max_risk
+    check("supplier_risk", ok, f"risk {risk:.2f} vs max {max_risk:.2f}")
+    if not ok:
+        approval = True
+
+    ok = (not require_preferred) or bool(supplier.get("preferred"))
+    check("approved_supplier", ok,
+          "On the approved/preferred supplier list" if ok else "Not on the approved/preferred supplier list — approval needed")
+    if not ok:
+        approval = True
+
+    if match_level == "INCOMPATIBLE":
+        ok = False
+    elif match_level == "POSSIBLE_SUBSTITUTE":
+        ok = allow_sub
+    else:
+        ok = True
+    check("specification", ok,
+          f"{match_level.replace('_', ' ').title()}" + (" — substitution requires approval" if match_level == "POSSIBLE_SUBSTITUTE" else ""))
+    if not ok:
+        blocked = True
+    if match_level == "POSSIBLE_SUBSTITUTE":
+        approval = True
+
+    decision = "BLOCKED" if blocked else ("APPROVAL_REQUIRED" if approval else "AUTO_APPROVED")
+    reasons = [c["detail"] for c in checks if not c["passed"]]
+    return {"decision": decision, "checks": checks, "reasons": reasons, "total": round(total, 2)}
+
+
+# --------------------------------------------------------------------------- #
+# 5. Inventory economics
+# --------------------------------------------------------------------------- #
+
+HOLDING_RATE = 0.22       # annual holding cost as a fraction of unit cost
+ORDER_COST = 45.0         # fixed cost per purchase order (£)
+
+
+def economic_order_qty(annual_demand: float, unit_cost: float,
+                       order_cost: float = ORDER_COST, holding_rate: float = HOLDING_RATE) -> float:
+    if annual_demand <= 0 or unit_cost <= 0:
+        return 0.0
+    return math.sqrt(2.0 * annual_demand * order_cost / (unit_cost * holding_rate))
+
+
+def demand_forecast(avg_daily_usage: float, horizon_days: int, trend: float = 0.0) -> float:
+    return round(max(0.0, avg_daily_usage * horizon_days * (1.0 + trend)), 2)
+
+
+def days_of_cover(available: float, avg_daily_usage: float) -> float | None:
+    if avg_daily_usage <= 0:
+        return None
+    return round(max(0.0, available) / avg_daily_usage, 1)
+
+
+def propose_replenishment(inv: dict, lead_time_days: int | None = None) -> dict:
+    """Core replenishment maths for one inventory row (no supplier selection)."""
+    available = float(inv["on_hand"]) - float(inv["reserved"])
+    reorder_point = float(inv["reorder_point"])
+    safety = float(inv["safety_stock"])
+    max_stock = float(inv["max_stock"])
+    usage = float(inv["avg_daily_usage"])
+    lead = int(lead_time_days if lead_time_days is not None else inv["lead_time_days"])
+    unit_cost = float(inv["unit_cost"])
+
+    needs_reorder = available <= reorder_point
+    gap_to_reorder = max(0.0, reorder_point - available)
+    lead_time_demand = usage * lead
+    eoq = economic_order_qty(usage * 365, unit_cost)
+    target_qty = max(gap_to_reorder + lead_time_demand, eoq, 1.0)
+    cap = max(0.0, max_stock - available)
+    if cap > 0:
+        target_qty = min(target_qty, cap)
+    suggested_qty = math.ceil(target_qty)
+    cover = days_of_cover(available, usage)
+    stockout_risk = None
+    if needs_reorder and cover is not None:
+        stockout_risk = "critical" if cover < lead + 1 else ("high" if cover < lead * 2 else "moderate")
+    return {
+        "available": round(available, 2),
+        "needs_reorder": needs_reorder,
+        "gap_to_reorder": round(gap_to_reorder, 2),
+        "lead_time_demand": round(lead_time_demand, 2),
+        "eoq": round(eoq, 1),
+        "suggested_qty": suggested_qty,
+        "days_of_cover": cover,
+        "stockout_risk": stockout_risk,
+        "forecast_7d": demand_forecast(usage, 7),
+        "forecast_30d": demand_forecast(usage, 30),
+        "lead_time_days": lead,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# 6. Logistics: CO2, routes
+# --------------------------------------------------------------------------- #
+
+MODE_CO2_KG_PER_KM = {
+    "Van": 0.55,
+    "Pallet freight": 0.95,
+    "Artic freight": 1.20,
+    "Sea freight": 0.02,
+    "Air freight": 1.50,
+}
+
+ROAD_COST_PER_KM = 1.10
+AVG_SPEED_KMH = 35.0
+
+
+def estimate_co2(distance_km: float, mode: str) -> float:
+    return round(float(distance_km) * MODE_CO2_KG_PER_KM.get(mode, 0.75), 2)
+
+
+def optimise_route(start: dict, stops: list[dict], mode: str = "Van") -> dict:
+    """Greedy nearest-neighbour multi-stop route with cost, time and CO2 estimates."""
+    remaining = [dict(s) for s in stops]
+    cur = {"name": start.get("name", "Depot"), "lat": start["lat"], "lon": start["lon"]}
+    total_km = 0.0
+    route = []
+    while remaining:
+        nxt = min(remaining, key=lambda s: haversine_km(cur["lat"], cur["lon"], s["lat"], s["lon"]))
+        leg = haversine_km(cur["lat"], cur["lon"], nxt["lat"], nxt["lon"])
+        total_km += leg
+        route.append({
+            "name": nxt.get("name", "Stop"),
+            "lat": nxt["lat"], "lon": nxt["lon"],
+            "leg_km": round(leg, 1),
+            "cumulative_km": round(total_km, 1),
+            "eta_minutes": int(round((total_km / AVG_SPEED_KMH) * 60)),
+        })
+        remaining = [s for s in remaining if s is not nxt]
+        cur = nxt
+    return {
+        "start": {"name": cur["name"] if not route else start.get("name", "Depot")},
+        "route": route,
+        "stops": len(route),
+        "total_km": round(total_km, 1),
+        "drive_minutes": int(round((total_km / AVG_SPEED_KMH) * 60)),
+        "cost": round(total_km * ROAD_COST_PER_KM, 2),
+        "co2_kg": estimate_co2(total_km, mode),
+        "mode": mode,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# 6b. Fulfilment option scoring (all commerce types)
+# --------------------------------------------------------------------------- #
+
+FULFIL_WEIGHTS = {"cost": 0.45, "speed": 0.20, "quality": 0.20, "risk": 0.10, "sustainability": 0.05}
+
+
+def score_fulfilment_options(options: list[dict], days_available: int | None = None) -> list[dict]:
+    """Score fulfilment options (stock, supplier, dropship, marketplace, digital, labour, transport).
+
+    Eligible options are ranked by weighted cost, speed, quality, risk and sustainability;
+    ineligible options (with an excluded_reason) are appended after them.
+    """
+    eligible = [o for o in options if o.get("eligible", True)]
+    ineligible = [o for o in options if not o.get("eligible", True)]
+    if not eligible:
+        return ineligible
+    costs = [o["total_cost"] for o in eligible if o.get("total_cost", 0) > 0]
+    min_cost = min(costs) if costs else 1.0
+    min_eta = min(int(o.get("eta_days") or 0) for o in eligible)
+    for o in eligible:
+        cost = float(o.get("total_cost") or 0)
+        cost_s = (min_cost / cost) if cost > 0 else 1.0
+        eta = int(o.get("eta_days") or 0)
+        if days_available is not None:
+            speed = 1.0 if eta <= days_available else max(0.0, 1.0 - (eta - days_available) / max(float(days_available), 1.0))
+        else:
+            speed = (min_eta + 1.0) / (eta + 1.0)
+        quality = float(o.get("rating", 4.3)) / 5.0
+        risk = max(0.0, 1.0 - float(o.get("risk", 0.1)))
+        sus = float(o.get("sustainability", 0.5))
+        comp = {"cost": cost_s, "speed": speed, "quality": quality, "risk": risk, "sustainability": sus}
+        o["score_components"] = {k: round(v, 4) for k, v in comp.items()}
+        o["score"] = round(sum(FULFIL_WEIGHTS[k] * comp[k] for k in FULFIL_WEIGHTS), 4)
+    eligible.sort(key=lambda o: o["score"], reverse=True)
+    return eligible + ineligible
+
+
+# --------------------------------------------------------------------------- #
+# 7. Adaptive communications selection
+# --------------------------------------------------------------------------- #
+
+PROFILE_WEIGHTS = {
+    "balanced":    {"bandwidth": 0.25, "latency": 0.20, "reliability": 0.25, "energy": 0.15, "cost": 0.15},
+    "throughput":  {"bandwidth": 0.55, "latency": 0.15, "reliability": 0.20, "energy": 0.05, "cost": 0.05},
+    "latency":     {"bandwidth": 0.15, "latency": 0.55, "reliability": 0.20, "energy": 0.05, "cost": 0.05},
+    "reliability": {"bandwidth": 0.15, "latency": 0.15, "reliability": 0.55, "energy": 0.075, "cost": 0.075},
+    "energy":      {"bandwidth": 0.20, "latency": 0.10, "reliability": 0.20, "energy": 0.40, "cost": 0.10},
+    "cost":        {"bandwidth": 0.20, "latency": 0.10, "reliability": 0.20, "energy": 0.10, "cost": 0.40},
+}
+
+
+def score_protocols(protocols: list[dict], environment: str = "urban",
+                    profile: str = "balanced", min_bandwidth_mbps: float = 0.0) -> dict:
+    """Rank available link-layer protocols for an environment and traffic profile."""
+    weights = PROFILE_WEIGHTS.get(profile, PROFILE_WEIGHTS["balanced"])
+    ranked = []
+    for p in protocols:
+        if not p.get("available", 1) or p.get("layer", "link") != "link":
+            continue
+        envs = [e.lower() for e in jloads(p.get("environments"), ["any"])]
+        if "any" not in envs and environment.lower() not in envs:
+            continue
+        if float(p.get("bandwidth_mbps") or 0) < float(min_bandwidth_mbps or 0):
+            continue
+        bw = max(0.0, float(p.get("bandwidth_mbps") or 0))
+        comp = {
+            "bandwidth": min(1.0, math.log10(1.0 + bw) / 4.0),
+            "latency": 1.0 / (1.0 + float(p.get("latency_ms") or 0) / 50.0),
+            "reliability": float(p.get("reliability") or 0.9),
+            "energy": 1.0 - float(p.get("energy") or 0),
+            "cost": 1.0 - float(p.get("cost") or 0),
+        }
+        score = sum(weights[k] * comp[k] for k in weights)
+        ranked.append({
+            "id": p["id"], "name": p["name"], "family": p.get("family"), "maturity": p.get("maturity"),
+            "bandwidth_mbps": bw, "latency_ms": p.get("latency_ms"), "reliability": p.get("reliability"),
+            "score": round(score, 4),
+            "components": {k: round(v, 3) for k, v in comp.items()},
+        })
+    ranked.sort(key=lambda r: r["score"], reverse=True)
+    chain = [r["name"] for r in ranked[:3]]
+    return {
+        "environment": environment, "profile": profile, "min_bandwidth_mbps": min_bandwidth_mbps,
+        "ranked": ranked, "chain": chain,
+        "primary": ranked[0] if ranked else None,
+        "fallbacks": ranked[1:3],
+    }
