@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+backend/data/
+
+# Local artefacts
+_bundle*
+backend/tests/_out.txt
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Sync / app internals
+.pi/

@@ -7,6 +7,8 @@ A full-stack, dependency-free supply-chain system for **all commerce types** —
 - **Public report:** [`docs/PUBLIC_REPORT.md`](docs/PUBLIC_REPORT.md) · standalone HTML in `dist/ascm-public-report.html`.
 - **Offline interactive panel:** `dist/ascm-panel.html` (single file, no server needed).
 
+**Version 1.1.0** · 114 Python tests + 70 in-app JS checks · zero dependencies
+
 ## Quick start
 
 ```bash
@@ -32,7 +34,7 @@ Coverage: spec matching, landed cost, scoring, policy decisions, inventory econo
 backend/
   run.py                    entry point (python3 backend/run.py --port 8787 --reset)
   ascm/
-    db.py                   schema (20 tables) + connection helpers
+    db.py                   schema (27 tables) + connection helpers
     seed.py                 realistic UK construction dataset
     geo.py                  haversine distance
     engines.py              pure decision engines (no I/O)
@@ -111,6 +113,18 @@ POST /api/demo/reset
 python3 backend/tools/export_demo.py     # seed → frontend/demo-data.js
 python3 tools/build_panel.py             # → dist/ascm-panel.html + dist/ascm-public-report.html
 ```
+
+## CI, Docker & Make
+
+```bash
+make test          # python3 -m unittest discover -s tests  (backend)
+make run           # run.py --port 8787 --reset
+make panel         # rebuild dist/ascm-panel.html + dist/ascm-public-report.html
+make docker        # build the container image
+docker run -p 8787:8787 jayprophit/ai-supply-chain   # live API + app on :8787
+```
+
+GitHub Actions (`.github/workflows/ci.yml`) runs the 114-test suite on every push and pull request.
 
 ## Notes
 

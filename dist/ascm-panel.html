@@ -481,7 +481,7 @@ input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; width: 20p
   window.ASCM_REPORT = {
     title: "AI Supply Chain Management System",
     subtitle: "Public Report — Genesis-aligned procurement, inventory, logistics and robotics coordination",
-    version: "1.0.0",
+    version: "1.1.0",
     published: "Public edition",
     sections: [
       {
@@ -2366,7 +2366,7 @@ window.ASCM_SEED = {"exported_at":"2026-12-30T04:08:59+00:00","suppliers":[{"id"
   /* ---------------- formatters ---------------- */
   const esc = (v) => String(v === null || v === undefined ? "" : v).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const num = (v, d = 0) => { const n = Number(v); return Number.isFinite(n) ? n.toLocaleString("en-GB", { minimumFractionDigits: d, maximumFractionDigits: d }) : "—"; };
-  const gbp = (v, d = 0) => { if (v === null || v === undefined || v === "" || !Number.isFinite(Number(v))) return "—"; return "£" + Number(v).toLocaleString("en-GB", { minimumFractionDigits: d, maximumFractionDigits: d }); };
+  const gbp = (v, d = 0) => { if (v === null || v === undefined || v === "" || !Number.isFinite(Number(v))) return "—"; const n = Number(v); return (n < 0 ? "-" : "") + "£" + Math.abs(n).toLocaleString("en-GB", { minimumFractionDigits: d, maximumFractionDigits: d }); };
   const gbp0 = (v) => gbp(v, 0);
   const gbp2 = (v) => gbp(v, 2);
   const pct = (v, d = 0) => (v === null || v === undefined || !Number.isFinite(Number(v))) ? "—" : (Number(v) * 100).toFixed(d) + "%";

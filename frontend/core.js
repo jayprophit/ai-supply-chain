@@ -12,7 +12,7 @@
   /* ---------------- formatters ---------------- */
   const esc = (v) => String(v === null || v === undefined ? "" : v).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const num = (v, d = 0) => { const n = Number(v); return Number.isFinite(n) ? n.toLocaleString("en-GB", { minimumFractionDigits: d, maximumFractionDigits: d }) : "—"; };
-  const gbp = (v, d = 0) => { if (v === null || v === undefined || v === "" || !Number.isFinite(Number(v))) return "—"; return "£" + Number(v).toLocaleString("en-GB", { minimumFractionDigits: d, maximumFractionDigits: d }); };
+  const gbp = (v, d = 0) => { if (v === null || v === undefined || v === "" || !Number.isFinite(Number(v))) return "—"; const n = Number(v); return (n < 0 ? "-" : "") + "£" + Math.abs(n).toLocaleString("en-GB", { minimumFractionDigits: d, maximumFractionDigits: d }); };
   const gbp0 = (v) => gbp(v, 0);
   const gbp2 = (v) => gbp(v, 2);
   const pct = (v, d = 0) => (v === null || v === undefined || !Number.isFinite(Number(v))) ? "—" : (Number(v) * 100).toFixed(d) + "%";

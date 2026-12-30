@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Backend tests (Python 3.12)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run unit / API tests (114 tests)
+        working-directory: backend
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Seed export + offline panel build (sanity check)
+        run: |
+          python3 backend/tools/export_demo.py
+          python3 tools/build_panel.py
+
+      - name: Check frontend files parse (syntax check via node)
+        run: |
+          for f in frontend/core.js frontend/demo-backend.js frontend/demo-commerce.js frontend/views-main.js frontend/views-ops.js frontend/views-commerce.js frontend/app.js frontend/report.js; do
+            node --check "$f"
+          done

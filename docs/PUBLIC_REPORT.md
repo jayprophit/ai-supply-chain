@@ -1,7 +1,7 @@
 # AI Supply Chain Management System — Public Report
 
 **Genesis-aligned procurement, inventory, logistics and robotics coordination**
-Version 1.0.0 · Public edition
+Version 1.1.0 · Public edition
 
 ---
 
@@ -56,12 +56,12 @@ Decision engines (pure, no I/O)
 Service layer (SupplyChainService)
   workflows · events · audit · digital twin simulations · explainability
         │
-Persistence — SQLite (20 tables)
+Persistence — SQLite (27 tables)
   suppliers · products · offers · projects · requirements · rfqs · bids · orders
   inventory · stock_movements · shipments · robots · robot_tasks · devices
   protocols · policies · approvals · events · audit_log · ip_registry
         │
-HTTP API (39 endpoints, JSON) + static hosting
+HTTP API (52 endpoints, JSON) + static hosting
         │
 Front end SPA (vanilla JS + CSS design system)
   live API when served over HTTP · identical JS demo engine when offline

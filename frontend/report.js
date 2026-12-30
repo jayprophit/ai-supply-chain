@@ -3,7 +3,7 @@
   window.ASCM_REPORT = {
     title: "AI Supply Chain Management System",
     subtitle: "Public Report — Genesis-aligned procurement, inventory, logistics and robotics coordination",
-    version: "1.0.0",
+    version: "1.1.0",
     published: "Public edition",
     sections: [
       {

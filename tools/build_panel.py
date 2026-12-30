@@ -77,7 +77,7 @@ body { padding: 0; }
         "var secs=R.sections.map(function(s){return '<section class=\"card rp-section\" id=\"rp-'+s.id+'\"><h2>'+s.title+'</h2>'+s.html+'</section>';}).join('');"
         "el.innerHTML='<div class=\"rp-top\"><div><div class=\"eyebrow\">Public report · '+R.published+'</div><h1>'+R.title+'</h1><p>'+R.subtitle+'</p></div><button class=\"btn sm ghost print-btn\" onclick=\"window.print()\">Print / PDF</button></div>'"
         "+'<div class=\"rp-hero\"><div class=\"eyebrow violet\">AI Supply Chain Management System · v'+R.version+'</div><h1>'+R.title+'</h1><p style=\"color:#b6c4dd;font-size:14px;max-width:62ch;margin:0\">'+R.subtitle+'</p>"
-        "+'<div class=\"row wrap gap-6\" style=\"margin-top:14px\"><span class=\"pill ok\"><i></i>Full-stack build</span><span class=\"pill cyan\"><i></i>84 tests passing</span><span class=\"pill violet\"><i></i>39 REST endpoints</span><span class=\"pill\"><i></i>Zero third-party dependencies</span></div></div>'"
+        "+'<div class=\"row wrap gap-6\" style=\"margin-top:14px\"><span class=\"pill ok\"><i></i>Full-stack build</span><span class=\"pill cyan\"><i></i>114 tests passing</span><span class=\"pill violet\"><i></i>52 REST endpoints</span><span class=\"pill\"><i></i>Zero third-party dependencies</span></div></div>'"
         "+'<nav class=\"rp-toc\">'+toc+'</nav><div class=\"report-body\">'+secs+'</div>'"
         "+'<div class=\"rp-foot\">Generated "+datetime.now(timezone.utc).strftime("%d %b %Y")+" · '+R.title+' v'+R.version+' · Public-facing summary — not legal advice.</div>';"
         "})();\n</script></body></html>"
