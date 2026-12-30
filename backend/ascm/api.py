@@ -5,6 +5,7 @@ import json
 import mimetypes
 import os
 import re
+from threading import RLock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -17,6 +18,7 @@ class Api:
 
     def __init__(self, service: SupplyChainService):
         self.svc = service
+        self._request_lock = RLock()
 
     # -- helpers ---------------------------------------------------------- #
     @staticmethod
@@ -32,7 +34,8 @@ class Api:
         path = path.rstrip("/") or "/"
         parts = [p for p in path.split("/") if p]
         try:
-            status, payload = self._route(method.upper(), parts, query, body)
+            with self._request_lock:
+                status, payload = self._route(method.upper(), parts, query, body)
         except ServiceError as exc:
             return exc.status, {"ok": False, "error": exc.message}
         except Exception as exc:  # pragma: no cover - defensive
@@ -243,7 +246,8 @@ class Api:
             if len(seg) == 3 and seg[0] == "contracts" and seg[2] == "calloff":
                 return 200, svc.calloff_contract(self._int(seg[1]), body)
             if seg == ["returns"]:
-                return 201, svc.create_return(body)
+                result = svc.create_return(body)
+                return (409 if result.get("code") == "RETURN_QUANTITY_EXCEEDED" else 201), result
             if len(seg) == 3 and seg[0] == "returns" and seg[2] == "approve":
                 return 200, svc.approve_return(self._int(seg[1]), body.get("actor") or "J. Powell")
             if len(seg) == 3 and seg[0] == "returns" and seg[2] == "reject":

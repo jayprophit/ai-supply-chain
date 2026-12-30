@@ -12,9 +12,9 @@
         html: `
 <p><strong>AI Supply Chain Management System (ASCM)</strong> turns a natural-language or structured requirement into a governed purchase: it understands what is needed, discovers nearby suppliers, compares the <em>total landed cost</em>, checks quality and risk, runs a reverse auction, routes the order through policy-based approvals, plans delivery, and keeps inventory replenished — all with an explainable audit trail.</p>
 <div class="report-callout"><strong>Origin.</strong> This build continues a long-running Genesis design thread covering automated procurement, dynamic restocking, supplier discovery, multi-tier bidding, communications, digital twins, IoT and future robotics. The thread asked for one system that serves a sole trader and an enterprise alike — and that keeps humans in control of consequential spending.</div>
-<p>The delivered system is a complete full-stack application: a dependency-free Python backend (stdlib + SQLite) exposing a REST API, and a rich, mobile-first web front end that runs against the live API or an identical in-browser demo engine.</p><p><strong>It is not limited to construction.</strong> The same sourcing engine now handles every commerce type — local shop and trade-counter sales, online stores, marketplaces (Amazon, Amazon Fresh, eBay and Etsy-style connectors), food with shelf-life and cold-chain rules, digital goods with instant delivery, labour and trades booked from a vetted worker pool, and transport/delivery services — with stock, supplier orders, dropship, marketplace purchase and service booking compared side by side.</p>
+<p>The Python backend uses SQLite and exposes a REST API. The mobile front end can use the Python API or an offline JavaScript demo. The demo uses sample records and does not enforce the backend dispatch and returns transactions.</p><p><strong>It is not limited to construction.</strong> The same sourcing engine now handles every commerce type — local shop and trade-counter sales, online stores, marketplaces (Amazon, Amazon Fresh, eBay and Etsy-style connectors), food with shelf-life and cold-chain rules, digital goods with instant delivery, labour and trades booked from a vetted worker pool, and transport/delivery services — with stock, supplier orders, dropship, marketplace purchase and service booking compared side by side.</p>
 <ul>
-<li><strong>Backend:</strong> 8 cooperating domain engines, 45 tables, 95 REST endpoints, 219 automated tests passing (+ 113 in-app JS checks).</li>
+<li><strong>Backend:</strong> 8 cooperating domain engines, 45 tables, 95 REST endpoints, backend test suite and separate Node lifecycle checks.</li>
 <li><strong>Front end:</strong> 14 workspaces — Overview, Procure, Reverse Auction, Commerce (any-channel fulfilment), Contracts, Suppliers, Labour &amp; services, Inventory, Logistics, Recommerce, Robotics &amp; Comms, Digital Twin, Governance, Public Report.</li>
 <li><strong>Governance:</strong> configurable approval limits, daily spend caps, preferred-supplier rules, substitution controls and an IP/maturity register.</li>
 </ul>`
@@ -49,7 +49,7 @@
 <tr><td>Service layer</td><td><code>SupplyChainService</code></td><td>Orchestration, workflows, events, audit, digital-twin simulations.</td></tr>
 <tr><td>Persistence</td><td>SQLite (45 tables)</td><td>Suppliers, offers, requirements, RFQs, bids, orders, inventory, movements, shipments, robots, devices, protocols, policies, approvals, events, audit, IP register, plus channels, marketplace_offers, workers, delivery_services, labour_bookings, sales_orders and sales_order_items.</td></tr>
 <tr><td>API</td><td><code>http.server</code> JSON API + static hosting</td><td>95 endpoints, CORS, path-traversal-safe static serving.</td></tr>
-<tr><td>Front end</td><td>Vanilla JS SPA · CSS design system · SVG charts</td><td>Real API in server mode; identical JS demo engine when opened offline.</td></tr>
+<tr><td>Front end</td><td>Vanilla JS SPA · CSS design system · SVG charts</td><td>Server mode uses the API. Offline mode uses sample data.</td></tr>
 </table>
 <h3>Requirement-to-reorder flow</h3>
 <ol>
@@ -164,15 +164,15 @@
         html: `
 <pre style="overflow:auto;background:rgba(4,9,20,.65);border:1px solid var(--line);border-radius:12px;padding:10px 12px;font-family:var(--mono);font-size:11px;line-height:1.55">cd backend
 python3 run.py --port 8787 --reset        # live API + front end at http://127.0.0.1:8787
-python3 -m unittest discover -s tests     # 206 tests — engines, service, HTTP, commerce, market, hire, contracts, returns, hardening, integrity, integration
+python3 -m unittest discover -s tests
 
 python3 tools/export_demo.py              # regenerate frontend/demo-data.js
 python3 ../tools/build_panel.py           # rebuild the single-file offline panel + public report</pre>
 <p>The front end automatically uses the live API when served over HTTP, and falls back to an in-browser implementation of the same rules when opened without a backend — so the demo is fully interactive either way. A seeded mixed-channel example is included: a food-app sales order awaiting fulfilment, a fulfilled online-store order combining marketplace and stock sourcing, and a booked site cleaner.</p>
 <h3>Verification summary</h3>
 <ul>
-<li>219 automated Python tests + 113 in-app JS checks: spec matching, landed cost, scoring, policy, inventory, routing, protocols, all-commerce fulfilment (marketplace, cold chain, digital, labour, transport), sales-order workflows, full service flows and a live HTTP server.</li>
-<li>All tests pass on Python 3.14 with SQLite 3.54 and zero third-party packages.</li>
+<li>The Python suite covers spec matching, landed cost, scoring, policy, inventory, routing, protocols, all-commerce fulfilment (marketplace, cold chain, digital, labour, transport), sales-order workflows, full service flows and a live HTTP server.</li>
+<li>The separate Node script checks how the inventory view presents live and offline data. See the workflow for the result of each run.</li>
 <li>Static file serving blocks path traversal; API errors return structured JSON.</li>
 </ul>`
       },

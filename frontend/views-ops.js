@@ -38,14 +38,34 @@
   }
   function STATUS_TONE(action) { const m = ASCM.ui.sPill && ({ APPROVAL_REQUIRED: "warn", AUTO_APPROVED: "ok", RECOMMENDATION: "info", MANUAL_REVIEW: "", BLOCKED: "bad", NO_SUPPLY: "bad" }); return (m && m[action]) || ""; }
 
+  function records(rows) { return Array.isArray(rows) && rows.every(r => r && typeof r === "object" && !Array.isArray(r)); }
+  function lotQuantity(value) {
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return "Not verified";
+    // Never round a positive fractional quantity to zero, or display an absent value as zero.
+    return value !== 0 && value < 0.000001 ? String(value) : value.toLocaleString("en-GB", { maximumFractionDigits: 6 });
+  }
+  function snapshotState(life) {
+    const rows = life.batches.concat(life.recalls);
+    const hasSeed = rows.some(r => r.snapshot === true);
+    const hasLive = rows.some(r => r.snapshot !== true);
+    return hasSeed && hasLive ? "mixed" : ASCM.api.isDemo() || hasSeed ? "demo" : "live";
+  }
+
   Views.inventory = {
     title: "Inventory",
     async load() {
       const [inventory, proposals, policies, movements] = await Promise.all([apiGet("/inventory"), apiGet("/inventory/proposals"), apiGet("/policies"), apiGet("/stock-movements", { limit: 12 })]);
+      const lifecycleWasDemo = ASCM.api.isDemo();
+      const lifecycle = await Promise.all([apiGet("/stock-batches"), apiGet("/recalls")])
+        .then(([batches, recalls]) => ({
+          available: lifecycleWasDemo === ASCM.api.isDemo() && records(batches) && records(recalls),
+          batches, recalls
+        }))
+        .catch(() => ({available: false, batches: [], recalls: []}));
       const pm = {}; policies.forEach((p) => { pm[p.key] = p.value; });
       mem.inventory = { inventory, proposals, policies: pm };
       mem.policies = pm;
-      return { inventory, proposals, policies: pm, movements };
+      return { inventory, proposals, policies: pm, movements, lifecycle };
     },
     render(d) {
       const pm = d.policies || {}, proposals = d.proposals || [], inventory = d.inventory || [];
@@ -75,6 +95,40 @@
           '<div class="row gap-8 mt-4"><div class="grow">' + progress(p, i.status === "reorder" ? "rose" : i.status === "watch" ? "amber" : "") + '</div><span class="xs muted tnum">' + num(i.available) + " " + esc(i.unit) + " avail · reorder " + num(i.reorder_point) + "</span></div></div>" +
           '<div class="li-end"><b class="tnum small">' + gbp0(i.value) + '</b><button class="btn xs ghost" data-action="adjust-inv" data-id="' + i.id + '">Adjust</button></div></div>';
       }).join("") + "</div></div>";
+
+      html += '<section aria-labelledby="lifecycle-title"><h2 id="lifecycle-title" class="section-title">Stock lots and recall status</h2>';
+      const life = d.lifecycle;
+      const source = life && life.available && records(life.batches) && records(life.recalls) ? snapshotState(life) : "unavailable";
+      if (source === "unavailable" || source === "mixed") {
+        html += '<div class="card"><p class="muted" role="status">Lifecycle records unavailable or from mixed sources. Do not infer sale eligibility or recall clearance.</p></div>';
+      } else {
+        const demo = source === "demo";
+        const active = life.recalls.filter(r => r.status === "open").length;
+        html += '<div class="card tight"><p class="small muted">' + (demo ?
+          "Offline seed snapshot only; not synced with demo inventory edits. No live sellable quantities or recall clearance." :
+          "Recorded lot quantities and current API eligibility. Absence of a recorded recall is not external recall clearance.") + '</p>' +
+          '<p class="small"><strong>' + active + ' open recall records</strong> · ' + life.batches.length + ' lot records (' + (demo ? "seed snapshot" : "API records") + ')</p>' +
+          '<h3 class="section-title">Recorded recalls</h3><div class="list" role="list">';
+        for (const r of life.recalls.slice().sort((a,b) => Number(b.status === "open") - Number(a.status === "open"))) {
+          html += '<div class="list-item" role="listitem"><div class="li-main"><div class="li-title">' + esc(r.product_name || "Unknown product") + ' · ' + esc(r.status || "Unknown status") +
+            '</div><div class="li-sub">Lot: ' + esc(r.lot_code || "All lots") + ' · ' + esc(r.reason || "Reason not recorded") + '</div></div></div>';
+        }
+        html += '</div>';
+        if (!life.recalls.length) html += '<p class="muted small">No recall records in this source.</p>';
+        html += '<h3 class="section-title">Recorded lots</h3><div class="list" role="list">';
+        for (const b of life.batches) {
+          const eligible = demo ? "Not verified" : lotQuantity(b.eligible_qty);
+          const unit = b.unit ? ' ' + esc(b.unit) : "";
+          html += '<div class="list-item" role="listitem"><div class="li-main"><div class="li-title">' + esc(b.product_name || "Unknown product") + ' · ' + esc(b.lot_code || "Lot not recorded") +
+            '</div><div class="li-sub">Recorded status: ' + esc(b.status || "Unknown status") + ' · Expires: ' + esc(b.expiry_date || "Not recorded") +
+            '</div><div class="small">Reserved: ' + lotQuantity(b.reserved) + unit + ' · Eligible quantity: ' + eligible + (eligible === "Not verified" ? "" : unit) +
+            '</div>' + (b.blocked_reason ? '<div class="small muted">' + esc(b.blocked_reason) + '</div>' : '') + '</div></div>';
+        }
+        html += '</div>';
+        if (!life.batches.length) html += '<p class="muted small">No lot records in this source.</p>';
+        html += '</div>';
+      }
+      html += '</section>';
 
       if ((d.movements || []).length) {
         html += '<div class="section-title"><span>Recent stock movements</span></div><div class="card tight"><div class="list">' + d.movements.map((m) => '<div class="list-item"><div class="avatar ' + (m.type === "in" ? "emerald" : "amber") + '" style="width:30px;height:30px">' + icon(m.type === "in" ? "plus" : "arrow") + '</div><div class="li-main"><div class="li-title" style="font-size:12.5px">' + esc(m.product_name) + ' <span class="faint">· ' + esc(m.warehouse) + '</span></div><div class="li-sub">' + (m.type === "in" ? "+" : "−") + num(m.qty) + " " + esc(m.unit) + " · " + esc(m.reason) + " · " + esc(m.reference) + "</div></div><span class=\"xs muted\" style=\"flex:none\">" + timeAgo(m.created_at) + "</span></div>").join("") + "</div></div>";
@@ -378,7 +432,7 @@
       let html = '<div class="view">' + head(R.title + " — Public Report", esc(R.subtitle), '<button class="btn sm ghost" data-action="print-report">' + icon("file") + "Print / PDF</button>");
       html += '<div class="hero-card mb-12"><div class="eyebrow violet">' + icon("file") + "Public report · v" + esc(R.version) + " · " + esc(R.published) + "</div>" +
         '<h2>' + esc(R.title) + "</h2><p>" + esc(R.subtitle) + "</p>" +
-        '<div class="hero-stats"><div><b>' + num(st.suppliers) + "</b><span>Suppliers</span></div><div><b>" + num(st.products) + "</b><span>Products</span></div><div><b>" + num(st.offers) + "</b><span>Offers</span></div><div><b>" + num(st.protocols) + "</b><span>Protocols</span></div><div><b>" + num(st.technologies_reviewed) + "</b><span>IP entries</span></div><div><b>219</b><span>Python tests</span></div><div><b>113</b><span>In-app checks</span></div><div><b>" + (meta.endpoints || []).length + "</b><span>REST endpoints</span></div></div></div>";
+        '<div class="hero-stats"><div><b>' + num(st.suppliers) + "</b><span>Suppliers</span></div><div><b>" + num(st.products) + "</b><span>Products</span></div><div><b>" + num(st.offers) + "</b><span>Offers</span></div><div><b>" + num(st.protocols) + "</b><span>Protocols</span></div><div><b>" + num(st.technologies_reviewed) + "</b><span>IP entries</span></div><div><b>" + num(st.policies) + "</b><span>Policies</span></div><div><b>" + (meta.endpoints || []).length + "</b><span>Route entries in this mode</span></div></div></div>";
       html += '<div class="report-toc">' + R.sections.map((s) => '<a href="#rp-' + s.id + '">' + esc(s.title) + "</a>").join("") + "</div>";
       html += '<div class="report-body">';
       R.sections.forEach((s) => { html += '<section class="card mt-12" id="rp-' + s.id + '"><h2 style="margin-top:0">' + esc(s.title) + "</h2>" + s.html + "</section>"; });

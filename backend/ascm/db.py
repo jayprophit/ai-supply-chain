@@ -705,9 +705,13 @@ def execute(conn: sqlite3.Connection, sql: str, params=()) -> sqlite3.Cursor:
     return cur
 
 
-def insert(conn: sqlite3.Connection, table: str, row: dict) -> int:
+def insert(conn: sqlite3.Connection, table: str, row: dict, *, commit: bool = True) -> int:
+    """Use commit=False only inside a transaction owned by the caller."""
+    if not commit and not conn.in_transaction:
+        raise RuntimeError("An active transaction is required for deferred insert")
     cols = ", ".join(row.keys())
     marks = ", ".join(["?"] * len(row))
     cur = conn.execute(f"INSERT INTO {table} ({cols}) VALUES ({marks})", list(row.values()))
-    conn.commit()
+    if commit:
+        conn.commit()
     return cur.lastrowid

@@ -747,24 +747,43 @@ def return_assessment(condition: str = "new", ground: str = "change_of_mind", po
 ALLOCATION_STRATEGIES = ("fefo", "fifo", "lifo")
 
 
-def allocate_batches(batches: list[dict], qty: float, strategy: str = "fefo", today=None) -> dict:
-    """Pure batch allocator (FEFO default). Eligibility: available, not recalled, not expired, remaining > 0."""
+def batch_availability(batch: dict, today=None) -> tuple[float, str | None]:
+    """Sellable quantity + explicit reason. Invalid legacy data is not stock."""
     today_s = str(today or today_date().isoformat())[:10]
+    if batch.get("status") != "available":
+        return 0.0, f"status {batch.get('status')}"
+    if batch.get("recall_id") or batch.get("active_recall"):
+        return 0.0, "recalled"
+    expiry = batch.get("expiry_date")
+    if expiry is not None and expiry != "":
+        try:
+            if not isinstance(expiry, str) or date.fromisoformat(expiry).isoformat() != expiry:
+                return 0.0, "invalid expiry date"
+        except ValueError:
+            return 0.0, "invalid expiry date"
+        if expiry < today_s:
+            return 0.0, "expired"
+    try:
+        qty, reserved = float(batch.get("qty") or 0), float(batch.get("reserved") or 0)
+    except (TypeError, ValueError):
+        return 0.0, "invalid quantity"
+    if not math.isfinite(qty) or not math.isfinite(reserved) or qty < 0 or reserved < 0 or reserved > qty:
+        return 0.0, "invalid quantity"
+    remaining = qty - reserved
+    return (remaining, None) if remaining > 1e-9 else (0.0, "no remaining qty")
+
+
+def allocate_batches(batches: list[dict], qty: float, strategy: str = "fefo", today=None,
+                     *, warehouse_limits: dict | None = None) -> dict:
+    """Pure batch allocator (FEFO default). Eligibility is shared with stock quotes."""
+    if isinstance(qty, bool) or not math.isfinite(float(qty)) or float(qty) <= 0:
+        raise ValueError("qty must be finite and greater than zero")
     strat = (strategy or "fefo").lower()
     if strat not in ALLOCATION_STRATEGIES:
         strat = "fefo"
     eligible, excluded = [], []
     for b in batches:
-        remaining = float(b.get("qty") or 0) - float(b.get("reserved") or 0)
-        reason = None
-        if b.get("status") != "available":
-            reason = f"status {b.get('status')}"
-        elif b.get("recall_id"):
-            reason = "recalled"
-        elif b.get("expiry_date") and str(b.get("expiry_date"))[:10] < today_s:
-            reason = "expired"
-        elif remaining <= 1e-9:
-            reason = "no remaining qty"
+        remaining, reason = batch_availability(b, today)
         if reason:
             excluded.append({"batch_id": b.get("id"), "lot_code": b.get("lot_code"), "reason": reason})
         else:
@@ -777,10 +796,17 @@ def allocate_batches(batches: list[dict], qty: float, strategy: str = "fefo", to
         eligible.sort(key=lambda x: (str(x[0].get("received_at") or ""), x[0].get("id") or 0), reverse=True)
     need = max(0.0, float(qty))
     allocations = []
+    capacity = None if warehouse_limits is None else dict(warehouse_limits)
     for b, remaining in eligible:
         if need <= 1e-9:
             break
         take = min(remaining, need)
+        if capacity is not None:
+            warehouse = b.get("inventory_id")
+            take = min(take, capacity.get(warehouse, 0.0))
+            if take <= 1e-9:
+                continue
+            capacity[warehouse] -= take
         allocations.append({"batch_id": b.get("id"), "lot_code": b.get("lot_code"), "qty": round(take, 4),
                             "expiry_date": b.get("expiry_date")})
         need -= take

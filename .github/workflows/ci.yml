@@ -19,7 +19,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Run unit / API tests (114 tests)
+      - name: Run unit / API tests
         working-directory: backend
         run: python3 -m unittest discover -s tests -v
 
@@ -30,6 +30,9 @@ jobs:
 
       - name: Check frontend files parse (syntax check via node)
         run: |
-          for f in frontend/core.js frontend/demo-backend.js frontend/demo-commerce.js frontend/views-main.js frontend/views-ops.js frontend/views-commerce.js frontend/app.js frontend/report.js; do
+          for f in frontend/*.js tools/test_lifecycle_view.js; do
             node --check "$f"
           done
+
+      - name: Check lifecycle view and source status
+        run: node tools/test_lifecycle_view.js

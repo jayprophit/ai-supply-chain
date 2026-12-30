@@ -490,9 +490,9 @@ input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; width: 20p
         html: `
 <p><strong>AI Supply Chain Management System (ASCM)</strong> turns a natural-language or structured requirement into a governed purchase: it understands what is needed, discovers nearby suppliers, compares the <em>total landed cost</em>, checks quality and risk, runs a reverse auction, routes the order through policy-based approvals, plans delivery, and keeps inventory replenished — all with an explainable audit trail.</p>
 <div class="report-callout"><strong>Origin.</strong> This build continues a long-running Genesis design thread covering automated procurement, dynamic restocking, supplier discovery, multi-tier bidding, communications, digital twins, IoT and future robotics. The thread asked for one system that serves a sole trader and an enterprise alike — and that keeps humans in control of consequential spending.</div>
-<p>The delivered system is a complete full-stack application: a dependency-free Python backend (stdlib + SQLite) exposing a REST API, and a rich, mobile-first web front end that runs against the live API or an identical in-browser demo engine.</p><p><strong>It is not limited to construction.</strong> The same sourcing engine now handles every commerce type — local shop and trade-counter sales, online stores, marketplaces (Amazon, Amazon Fresh, eBay and Etsy-style connectors), food with shelf-life and cold-chain rules, digital goods with instant delivery, labour and trades booked from a vetted worker pool, and transport/delivery services — with stock, supplier orders, dropship, marketplace purchase and service booking compared side by side.</p>
+<p>The Python backend uses SQLite and exposes a REST API. The mobile front end can use the Python API or an offline JavaScript demo. The demo uses sample records and does not enforce the backend dispatch and returns transactions.</p><p><strong>It is not limited to construction.</strong> The same sourcing engine now handles every commerce type — local shop and trade-counter sales, online stores, marketplaces (Amazon, Amazon Fresh, eBay and Etsy-style connectors), food with shelf-life and cold-chain rules, digital goods with instant delivery, labour and trades booked from a vetted worker pool, and transport/delivery services — with stock, supplier orders, dropship, marketplace purchase and service booking compared side by side.</p>
 <ul>
-<li><strong>Backend:</strong> 8 cooperating domain engines, 45 tables, 95 REST endpoints, 219 automated tests passing (+ 113 in-app JS checks).</li>
+<li><strong>Backend:</strong> 8 cooperating domain engines, 45 tables, 95 REST endpoints, backend test suite and separate Node lifecycle checks.</li>
 <li><strong>Front end:</strong> 14 workspaces — Overview, Procure, Reverse Auction, Commerce (any-channel fulfilment), Contracts, Suppliers, Labour &amp; services, Inventory, Logistics, Recommerce, Robotics &amp; Comms, Digital Twin, Governance, Public Report.</li>
 <li><strong>Governance:</strong> configurable approval limits, daily spend caps, preferred-supplier rules, substitution controls and an IP/maturity register.</li>
 </ul>`
@@ -527,7 +527,7 @@ input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; width: 20p
 <tr><td>Service layer</td><td><code>SupplyChainService</code></td><td>Orchestration, workflows, events, audit, digital-twin simulations.</td></tr>
 <tr><td>Persistence</td><td>SQLite (45 tables)</td><td>Suppliers, offers, requirements, RFQs, bids, orders, inventory, movements, shipments, robots, devices, protocols, policies, approvals, events, audit, IP register, plus channels, marketplace_offers, workers, delivery_services, labour_bookings, sales_orders and sales_order_items.</td></tr>
 <tr><td>API</td><td><code>http.server</code> JSON API + static hosting</td><td>95 endpoints, CORS, path-traversal-safe static serving.</td></tr>
-<tr><td>Front end</td><td>Vanilla JS SPA · CSS design system · SVG charts</td><td>Real API in server mode; identical JS demo engine when opened offline.</td></tr>
+<tr><td>Front end</td><td>Vanilla JS SPA · CSS design system · SVG charts</td><td>Server mode uses the API. Offline mode uses sample data.</td></tr>
 </table>
 <h3>Requirement-to-reorder flow</h3>
 <ol>
@@ -642,15 +642,15 @@ input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; width: 20p
         html: `
 <pre style="overflow:auto;background:rgba(4,9,20,.65);border:1px solid var(--line);border-radius:12px;padding:10px 12px;font-family:var(--mono);font-size:11px;line-height:1.55">cd backend
 python3 run.py --port 8787 --reset        # live API + front end at http://127.0.0.1:8787
-python3 -m unittest discover -s tests     # 206 tests — engines, service, HTTP, commerce, market, hire, contracts, returns, hardening, integrity, integration
+python3 -m unittest discover -s tests
 
 python3 tools/export_demo.py              # regenerate frontend/demo-data.js
 python3 ../tools/build_panel.py           # rebuild the single-file offline panel + public report</pre>
 <p>The front end automatically uses the live API when served over HTTP, and falls back to an in-browser implementation of the same rules when opened without a backend — so the demo is fully interactive either way. A seeded mixed-channel example is included: a food-app sales order awaiting fulfilment, a fulfilled online-store order combining marketplace and stock sourcing, and a booked site cleaner.</p>
 <h3>Verification summary</h3>
 <ul>
-<li>219 automated Python tests + 113 in-app JS checks: spec matching, landed cost, scoring, policy, inventory, routing, protocols, all-commerce fulfilment (marketplace, cold chain, digital, labour, transport), sales-order workflows, full service flows and a live HTTP server.</li>
-<li>All tests pass on Python 3.14 with SQLite 3.54 and zero third-party packages.</li>
+<li>The Python suite covers spec matching, landed cost, scoring, policy, inventory, routing, protocols, all-commerce fulfilment (marketplace, cold chain, digital, labour, transport), sales-order workflows, full service flows and a live HTTP server.</li>
+<li>The separate Node script checks how the inventory view presents live and offline data. See the workflow for the result of each run.</li>
 <li>Static file serving blocks path traversal; API errors return structured JSON.</li>
 </ul>`
       },
@@ -1817,6 +1817,15 @@ window.ASCM_SEED = {"exported_at":"2026-12-30T16:56:48+00:00","suppliers":[{"id"
         case u[0] === "inventory" && u[1] === "proposals": r = this.inventoryProposals(); break;
         case u[0] === "inventory": r = this.listInventory(); break;
         case u[0] === "stock-movements": r = this.stockMovements(q.inventory_id ? Number(q.inventory_id) : null, 40); break;
+        case u[0] === "stock-batches": r = (this.seed.stock_batches || []).map(b => {
+          const p = this.product(b.product_id);
+          return Object.assign({}, b, {product_name: p ? p.name : "Unknown product", unit: p ? p.unit : "",
+            eligible_qty: null, blocked_reason: "Seed snapshot only", snapshot: true});
+        }); break;
+        case u[0] === "recalls": r = (this.seed.recalls || []).map(b => {
+          const p = this.product(b.product_id);
+          return Object.assign({}, b, {product_name: p ? p.name : "Unknown product", snapshot: true});
+        }); break;
         case u[0] === "shipments": r = this.listShipments(); break;
         case u[0] === "robots": r = this.listRobots(); break;
         case u[0] === "robot-tasks": r = this.listRobotTasks(); break;
@@ -3616,14 +3625,34 @@ window.ASCM_SEED = {"exported_at":"2026-12-30T16:56:48+00:00","suppliers":[{"id"
   }
   function STATUS_TONE(action) { const m = ASCM.ui.sPill && ({ APPROVAL_REQUIRED: "warn", AUTO_APPROVED: "ok", RECOMMENDATION: "info", MANUAL_REVIEW: "", BLOCKED: "bad", NO_SUPPLY: "bad" }); return (m && m[action]) || ""; }
 
+  function records(rows) { return Array.isArray(rows) && rows.every(r => r && typeof r === "object" && !Array.isArray(r)); }
+  function lotQuantity(value) {
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return "Not verified";
+    // Never round a positive fractional quantity to zero, or display an absent value as zero.
+    return value !== 0 && value < 0.000001 ? String(value) : value.toLocaleString("en-GB", { maximumFractionDigits: 6 });
+  }
+  function snapshotState(life) {
+    const rows = life.batches.concat(life.recalls);
+    const hasSeed = rows.some(r => r.snapshot === true);
+    const hasLive = rows.some(r => r.snapshot !== true);
+    return hasSeed && hasLive ? "mixed" : ASCM.api.isDemo() || hasSeed ? "demo" : "live";
+  }
+
   Views.inventory = {
     title: "Inventory",
     async load() {
       const [inventory, proposals, policies, movements] = await Promise.all([apiGet("/inventory"), apiGet("/inventory/proposals"), apiGet("/policies"), apiGet("/stock-movements", { limit: 12 })]);
+      const lifecycleWasDemo = ASCM.api.isDemo();
+      const lifecycle = await Promise.all([apiGet("/stock-batches"), apiGet("/recalls")])
+        .then(([batches, recalls]) => ({
+          available: lifecycleWasDemo === ASCM.api.isDemo() && records(batches) && records(recalls),
+          batches, recalls
+        }))
+        .catch(() => ({available: false, batches: [], recalls: []}));
       const pm = {}; policies.forEach((p) => { pm[p.key] = p.value; });
       mem.inventory = { inventory, proposals, policies: pm };
       mem.policies = pm;
-      return { inventory, proposals, policies: pm, movements };
+      return { inventory, proposals, policies: pm, movements, lifecycle };
     },
     render(d) {
       const pm = d.policies || {}, proposals = d.proposals || [], inventory = d.inventory || [];
@@ -3653,6 +3682,40 @@ window.ASCM_SEED = {"exported_at":"2026-12-30T16:56:48+00:00","suppliers":[{"id"
           '<div class="row gap-8 mt-4"><div class="grow">' + progress(p, i.status === "reorder" ? "rose" : i.status === "watch" ? "amber" : "") + '</div><span class="xs muted tnum">' + num(i.available) + " " + esc(i.unit) + " avail · reorder " + num(i.reorder_point) + "</span></div></div>" +
           '<div class="li-end"><b class="tnum small">' + gbp0(i.value) + '</b><button class="btn xs ghost" data-action="adjust-inv" data-id="' + i.id + '">Adjust</button></div></div>';
       }).join("") + "</div></div>";
+
+      html += '<section aria-labelledby="lifecycle-title"><h2 id="lifecycle-title" class="section-title">Stock lots and recall status</h2>';
+      const life = d.lifecycle;
+      const source = life && life.available && records(life.batches) && records(life.recalls) ? snapshotState(life) : "unavailable";
+      if (source === "unavailable" || source === "mixed") {
+        html += '<div class="card"><p class="muted" role="status">Lifecycle records unavailable or from mixed sources. Do not infer sale eligibility or recall clearance.</p></div>';
+      } else {
+        const demo = source === "demo";
+        const active = life.recalls.filter(r => r.status === "open").length;
+        html += '<div class="card tight"><p class="small muted">' + (demo ?
+          "Offline seed snapshot only; not synced with demo inventory edits. No live sellable quantities or recall clearance." :
+          "Recorded lot quantities and current API eligibility. Absence of a recorded recall is not external recall clearance.") + '</p>' +
+          '<p class="small"><strong>' + active + ' open recall records</strong> · ' + life.batches.length + ' lot records (' + (demo ? "seed snapshot" : "API records") + ')</p>' +
+          '<h3 class="section-title">Recorded recalls</h3><div class="list" role="list">';
+        for (const r of life.recalls.slice().sort((a,b) => Number(b.status === "open") - Number(a.status === "open"))) {
+          html += '<div class="list-item" role="listitem"><div class="li-main"><div class="li-title">' + esc(r.product_name || "Unknown product") + ' · ' + esc(r.status || "Unknown status") +
+            '</div><div class="li-sub">Lot: ' + esc(r.lot_code || "All lots") + ' · ' + esc(r.reason || "Reason not recorded") + '</div></div></div>';
+        }
+        html += '</div>';
+        if (!life.recalls.length) html += '<p class="muted small">No recall records in this source.</p>';
+        html += '<h3 class="section-title">Recorded lots</h3><div class="list" role="list">';
+        for (const b of life.batches) {
+          const eligible = demo ? "Not verified" : lotQuantity(b.eligible_qty);
+          const unit = b.unit ? ' ' + esc(b.unit) : "";
+          html += '<div class="list-item" role="listitem"><div class="li-main"><div class="li-title">' + esc(b.product_name || "Unknown product") + ' · ' + esc(b.lot_code || "Lot not recorded") +
+            '</div><div class="li-sub">Recorded status: ' + esc(b.status || "Unknown status") + ' · Expires: ' + esc(b.expiry_date || "Not recorded") +
+            '</div><div class="small">Reserved: ' + lotQuantity(b.reserved) + unit + ' · Eligible quantity: ' + eligible + (eligible === "Not verified" ? "" : unit) +
+            '</div>' + (b.blocked_reason ? '<div class="small muted">' + esc(b.blocked_reason) + '</div>' : '') + '</div></div>';
+        }
+        html += '</div>';
+        if (!life.batches.length) html += '<p class="muted small">No lot records in this source.</p>';
+        html += '</div>';
+      }
+      html += '</section>';
 
       if ((d.movements || []).length) {
         html += '<div class="section-title"><span>Recent stock movements</span></div><div class="card tight"><div class="list">' + d.movements.map((m) => '<div class="list-item"><div class="avatar ' + (m.type === "in" ? "emerald" : "amber") + '" style="width:30px;height:30px">' + icon(m.type === "in" ? "plus" : "arrow") + '</div><div class="li-main"><div class="li-title" style="font-size:12.5px">' + esc(m.product_name) + ' <span class="faint">· ' + esc(m.warehouse) + '</span></div><div class="li-sub">' + (m.type === "in" ? "+" : "−") + num(m.qty) + " " + esc(m.unit) + " · " + esc(m.reason) + " · " + esc(m.reference) + "</div></div><span class=\"xs muted\" style=\"flex:none\">" + timeAgo(m.created_at) + "</span></div>").join("") + "</div></div>";
@@ -3956,7 +4019,7 @@ window.ASCM_SEED = {"exported_at":"2026-12-30T16:56:48+00:00","suppliers":[{"id"
       let html = '<div class="view">' + head(R.title + " — Public Report", esc(R.subtitle), '<button class="btn sm ghost" data-action="print-report">' + icon("file") + "Print / PDF</button>");
       html += '<div class="hero-card mb-12"><div class="eyebrow violet">' + icon("file") + "Public report · v" + esc(R.version) + " · " + esc(R.published) + "</div>" +
         '<h2>' + esc(R.title) + "</h2><p>" + esc(R.subtitle) + "</p>" +
-        '<div class="hero-stats"><div><b>' + num(st.suppliers) + "</b><span>Suppliers</span></div><div><b>" + num(st.products) + "</b><span>Products</span></div><div><b>" + num(st.offers) + "</b><span>Offers</span></div><div><b>" + num(st.protocols) + "</b><span>Protocols</span></div><div><b>" + num(st.technologies_reviewed) + "</b><span>IP entries</span></div><div><b>219</b><span>Python tests</span></div><div><b>113</b><span>In-app checks</span></div><div><b>" + (meta.endpoints || []).length + "</b><span>REST endpoints</span></div></div></div>";
+        '<div class="hero-stats"><div><b>' + num(st.suppliers) + "</b><span>Suppliers</span></div><div><b>" + num(st.products) + "</b><span>Products</span></div><div><b>" + num(st.offers) + "</b><span>Offers</span></div><div><b>" + num(st.protocols) + "</b><span>Protocols</span></div><div><b>" + num(st.technologies_reviewed) + "</b><span>IP entries</span></div><div><b>" + num(st.policies) + "</b><span>Policies</span></div><div><b>" + (meta.endpoints || []).length + "</b><span>Route entries in this mode</span></div></div></div>";
       html += '<div class="report-toc">' + R.sections.map((s) => '<a href="#rp-' + s.id + '">' + esc(s.title) + "</a>").join("") + "</div>";
       html += '<div class="report-body">';
       R.sections.forEach((s) => { html += '<section class="card mt-12" id="rp-' + s.id + '"><h2 style="margin-top:0">' + esc(s.title) + "</h2>" + s.html + "</section>"; });
@@ -4344,7 +4407,7 @@ window.ASCM_SEED = {"exported_at":"2026-12-30T16:56:48+00:00","suppliers":[{"id"
           html += '<button class="side-item' + (state.view === n.id ? " active" : "") + '" data-action="nav" data-view="' + n.id + '">' + icon(n.icon) + "<span>" + esc(n.label) + "</span>" + (n.id === "governance" && mem.pendingApprovals ? '<span class="side-badge">' + mem.pendingApprovals + "</span>" : "") + "</button>";
         });
       });
-      html += '<div class="side-foot">AI Supply Chain Management System<br>v1.0 · ' + (ASCM.api.isDemo() ? "offline demo engine" : "live API") + "</div>";
+      html += '<div class="side-foot">AI Supply Chain Management System<br>v' + esc(window.ASCM_REPORT.version) + ' · ' + (ASCM.api.isDemo() ? "offline demo engine" : "live API") + "</div>";
       sb.innerHTML = html;
     }
     const chips = document.getElementById("nav-chips");
