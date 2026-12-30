@@ -1353,7 +1353,8 @@ class SupplyChainService(CommerceMixin):
         watch = [i for i in inventory if i["status"] == "watch"]
         ok = [i for i in inventory if i["status"] == "ok"]
         pending_approvals = [a for a in approvals if a["status"] == "pending"]
-        on_time = round(sum(s["on_time_rate"] * (s["offer_count"] or 1) for s in suppliers) / max(1, sum(s["offer_count"] or 1 for s in suppliers)), 4)
+        ot_rows = [(float(s["on_time_rate"]), int(s["offer_count"] or 0)) for s in suppliers if (s["offer_count"] or 0) > 0]
+        on_time = round(sum(rate * cnt for rate, cnt in ot_rows) / sum(cnt for _, cnt in ot_rows), 4) if ot_rows else 0.0
         fleet_ready = sum(1 for r in robots if r["status"] not in ("maintenance", "offline"))
         co2 = round(sum(float(s["co2_kg"] or 0) for s in shipments if s["status"] != "delivered"), 2)
 

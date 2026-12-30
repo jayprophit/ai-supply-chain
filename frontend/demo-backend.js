@@ -1081,8 +1081,9 @@
       const byCat = {}; activeOrders.forEach((o) => { const k = o.category || "Other"; byCat[k] = rnd((byCat[k] || 0) + num(o.landed_cost)); });
       const low = inventory.filter((i) => i.status === "reorder"), watch = inventory.filter((i) => i.status === "watch"), ok = inventory.filter((i) => i.status === "ok");
       const pending = approvals.filter((a) => a.status === "pending");
-      const offCount = suppliers.reduce((s, x) => s + (x.offer_count || 0), 0);
-      const onTime = rnd(offCount ? suppliers.reduce((s, x) => s + x.on_time_rate * (x.offer_count || 1), 0) / offCount : 0, 4);
+      const otRows = suppliers.filter((x) => (x.offer_count || 0) > 0);
+      const offCount = otRows.reduce((s, x) => s + x.offer_count, 0);
+      const onTime = rnd(offCount ? otRows.reduce((s, x) => s + x.on_time_rate * x.offer_count, 0) / offCount : 0, 4);
       const orderStatus = {}; orders.forEach((o) => { orderStatus[o.status] = (orderStatus[o.status] || 0) + 1; });
       const shipStatus = {}; shipments.forEach((s) => { shipStatus[s.status] = (shipStatus[s.status] || 0) + 1; });
       return {
