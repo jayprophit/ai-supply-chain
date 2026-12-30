@@ -2,6 +2,30 @@
 
 All notable changes to **AI Supply Chain** (the AI Supply Chain Management System).
 
+## [1.5.0] — 2026-12-30 · Returns & recommerce (circular economy)
+
+### Added
+- **Returns (RMA)** (`returns` table — 33 tables total): condition-based assessment in `engines.return_assessment()`
+  — **new** → 100% refund + restock (stock movement in), **opened** → 90% refund + resell listing,
+  **damaged** → 50% refund + recycle (or donate for non-recyclable food). Refund defaults to the product sale
+  price, falling back to inventory unit cost; validation for unknown products, quantities and conditions.
+- **Surplus detection** (`engines.surplus_options()`): inventory held above a location's maximum stock produces
+  four scored circular options — **resell · reuse · donate · recycle** — each with recovery value, CO₂ saved and
+  landfill diverted; the best-recovery option is recommended (e.g. OSB boards → reuse £1,512; drill bits → resell).
+  Two seeded surplus lines: 140 OSB boards at Bolton, 16 drill bit sets in the Returns Bay.
+- **Recommerce listings** (`recommerce_listings` table): resold, reused, donated, recycled and returned-stock
+  listings with asking price, recovery estimate, channel and status; seeded listing `RC-…-0001` on eBay.
+- **Actions & APIs**: `GET/POST /api/returns`, `POST /api/surplus/{id}/act`, `GET /api/surplus`,
+  `GET /api/recommerce` (67 endpoints). Events `ReturnProcessed`, `SurplusResold`, `SurplusReused`,
+  `SurplusDonated`, `SurplusRecycled`.
+- **Recommerce workspace** (14 workspaces): KPI strip (surplus lines, recoverable value, returns, CO₂ avoided),
+  surplus cards with four action tiles, returns history, recommerce listings; New return (RMA) sheet.
+- Seeded return `RET-…-0001` (5 hi-vis vests restocked, £62.50 refund) and two surplus inventory rows.
+- Tests: `backend/tests/test_recommerce.py` (16 new tests — 179 total) and 9 new in-app JS checks (109 total).
+
+### Changed
+- Version 1.5.0 across backend, report, docs and landing; counts updated (33 tables, 67 endpoints, 14 workspaces).
+
 ## [1.4.0] — 2026-12-30 · Framework contracts & call-off pricing
 
 ### Added

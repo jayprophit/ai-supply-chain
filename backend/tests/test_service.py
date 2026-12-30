@@ -24,7 +24,7 @@ class SeedAndQueryTests(ServiceTestBase):
         self.assertEqual(len(self.s.list_robots()), 6)
         self.assertEqual(len(self.s.list_devices()), 8)
         self.assertEqual(len(self.s.list_protocols()), 19)
-        self.assertEqual(len(self.s.list_inventory()), 13)
+        self.assertEqual(len(self.s.list_inventory()), 15)
         self.assertEqual(len(self.s.list_shipments()), 4)
 
     def test_products_parsed_and_priced(self):

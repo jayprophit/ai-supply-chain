@@ -17,6 +17,7 @@
     { id: "labour", label: "Labour & services", icon: "user", group: "Operations", short: "Labour" },
     { id: "inventory", label: "Inventory", icon: "box", group: "Operations", primary: true },
     { id: "logistics", label: "Logistics", icon: "truck", group: "Operations", primary: true },
+    { id: "recommerce", label: "Recommerce", icon: "leaf", group: "Operations", short: "Recommerce" },
     { id: "robotics", label: "Robotics & comms", icon: "cpu", group: "Operations", short: "Robotics" },
     { id: "twin", label: "Digital twin", icon: "layers", group: "Intelligence" },
     { id: "governance", label: "Governance", icon: "shield", group: "Intelligence" },
@@ -351,6 +352,20 @@
     ASCM.openSheet({ title: "Call off " + c.code, sub: "Raises a purchase order at the contract rate.", body });
   }
 
+  function returnSheet() {
+    const rc = mem.recommerce || {};
+    const products = rc.products || [];
+    if (!products.length) { toast("Catalogue not loaded yet — open Recommerce again", "error"); return; }
+    const body = '<form id="return-form">' +
+      '<div class="field"><label>Product</label><select id="rt-product" class="input">' + products.map((p) => '<option value="' + p.id + '">' + esc(p.name) + " (" + esc(p.unit) + ")" + (p.sale_price ? " · " + gbp2(p.sale_price) : "") + "</option>").join("") + "</select></div>" +
+      '<div class="field-row"><div class="field"><label>Quantity</label><input id="rt-qty" class="input" type="number" min="0.01" step="any" value="1" required inputmode="decimal"></div>' +
+      '<div class="field"><label>Condition</label><select id="rt-condition" class="input"><option value="new">New / unopened — 100% → restock</option><option value="opened">Opened / used — 90% → resell</option><option value="damaged">Damaged / faulty — 50% → recycle/donate</option></select></div></div>' +
+      '<div class="field"><label>Customer</label><input id="rt-customer" class="input" value="Walk-in customer"></div>' +
+      '<div class="field"><label>Reason (optional)</label><input id="rt-reason" class="input" placeholder="e.g. Wrong size / faulty on arrival"></div>' +
+      '<button class="btn block" type="submit">' + icon("refresh") + "Process return</button></form>";
+    ASCM.openSheet({ title: "New return (RMA)", sub: "Refund, restock/recommerce action and stock movement are calculated automatically.", body });
+  }
+
   function moreMenu() {
     const body = '<div class="col gap-8">' + NAV.filter((n) => !n.primary).map((n) => '<button class="list-item click" style="border:1px solid var(--line);border-radius:13px;padding:11px 12px" data-action="nav" data-view="' + n.id + '"><div class="avatar violet">' + icon(n.icon) + '</div><div class="li-main"><div class="li-title">' + esc(n.label) + '</div><div class="li-sub">' + esc(n.group) + '</div></div>' + icon("chevron") + "</button>").join("") + "</div>";
     ASCM.openSheet({ title: "All workspaces", sub: "Everything in the session", body });
@@ -496,6 +511,17 @@
         }
         case "new-so": newSalesOrderSheet(); return;
         case "new-contract": newContractSheet(); return;
+        case "new-return": returnSheet(); return;
+        case "surplus-act": {
+          const restore = busy(el, "Working");
+          try {
+            const res = await apiPost("/surplus/" + el.dataset.id + "/act", { action: el.dataset.op });
+            if (!res || res.ok === false) { restore(); toast((res && res.message) || "Could not action surplus", "error"); return; }
+            toast(res.qty + " × " + res.listing.product_name + " — " + res.label + ": recovery " + gbp0(res.recovery) + ", CO₂ saved " + res.co2_saved_kg + " kg", "success");
+            await loadCurrent(false);
+          } catch (err) { restore(); handleError(err); }
+          return;
+        }
         case "calloff": calloffSheet(el.dataset.id); return;
         case "so-sheet": {
           const detail = await apiGet("/sales-orders/" + el.dataset.id);
@@ -678,6 +704,18 @@
           toast(detail.code + " created — " + gbp2(detail.subtotal) + " on " + detail.channel_name, "success");
           await loadCurrent(false);
           soSheet(detail);
+        } catch (err) { restore(); handleError(err); }
+        return;
+      }
+      if (form.id === "return-form") {
+        const body = { product_id: Number(document.getElementById("rt-product").value), qty: Number(document.getElementById("rt-qty").value), condition: document.getElementById("rt-condition").value, customer_name: document.getElementById("rt-customer").value, reason: document.getElementById("rt-reason").value };
+        if (!(body.qty > 0)) { toast("Quantity must be greater than zero", "error"); return; }
+        const btn = form.querySelector('button[type="submit"]'); const restore = busy(btn, "Processing");
+        try {
+          const res = await apiPost("/returns", body);
+          ASCM.closeSheet();
+          toast(res.return.code + " processed — refund " + gbp2(res.refund) + " · " + res.assessment.action_label + (res.listing ? " · " + res.listing.code + " " + res.listing.status : ""), "success");
+          await loadCurrent(false);
         } catch (err) { restore(); handleError(err); }
         return;
       }

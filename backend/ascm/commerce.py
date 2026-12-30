@@ -521,6 +521,186 @@ class CommerceMixin:
         out = next(x for x in self.list_contracts() if x["id"] == contract_id)
         return {"ok": True, "order": self._order(order_id), "policy": pol, "contract": out}
 
+    # ------------------------------------------------------------------ #
+    # Returns & recommerce (circular economy)
+    # ------------------------------------------------------------------ #
+    def _next_doc(self, table, prefix):
+        next_id = (q1(self.conn, f"SELECT COALESCE(MAX(id), 0) AS m FROM {table}")["m"]) + 1
+        return f"{prefix}-{engines.now_dt().year}-{next_id:04d}"
+
+    def _return_view(self, r):
+        p = self._product(r["product_id"]) or {}
+        row = dict(r)
+        row["product_name"] = p.get("name")
+        row["unit"] = p.get("unit")
+        row["commerce_type"] = p.get("commerce_type") or "materials"
+        return row
+
+    def list_returns(self):
+        return [self._return_view(r) for r in q(self.conn, "SELECT * FROM returns ORDER BY created_at DESC, id DESC")]
+
+    def list_recommerce(self):
+        return q(self.conn, """
+            SELECT rc.*, p.name AS product_name, p.unit, p.commerce_type
+            FROM recommerce_listings rc LEFT JOIN products p ON p.id = rc.product_id
+            ORDER BY rc.created_at DESC, rc.id DESC""")
+
+    def _create_listing(self, source, product, qty, unit_cost, asking_price, channel, action, reference,
+                        inventory_id=None, status="listed"):
+        code = self._next_doc("recommerce_listings", "RC")
+        if action == "resell":
+            recovery = round(0.55 * float(asking_price) * float(qty), 2)
+        elif action == "recycle":
+            recovery = round(float(asking_price) * float(qty), 2)
+        else:
+            recovery = 0.0
+        lid = insert(self.conn, "recommerce_listings", dict(
+            code=code, source=source, inventory_id=inventory_id, product_id=product["id"], qty=qty,
+            unit_cost=round(float(unit_cost), 2), asking_price=round(float(asking_price), 2),
+            recovery_estimate=recovery, channel=channel, action=action, status=status, reference=reference,
+            created_at=engines.now_iso()))
+        row = dict(q1(self.conn, "SELECT * FROM recommerce_listings WHERE id=?", (lid,)))
+        row["product_name"] = product["name"]
+        return row
+
+    def create_return(self, body):
+        product = self._product(body.get("product_id"))
+        if not product:
+            raise ServiceError("Unknown product", 404)
+        try:
+            qty = float(body.get("qty") or 0)
+        except (TypeError, ValueError):
+            raise ServiceError("qty must be numeric", 422)
+        if qty <= 0:
+            raise ServiceError("qty must be greater than zero", 422)
+        condition = str(body.get("condition") or "new").lower()
+        if condition not in engines.RETURN_CONDITIONS:
+            raise ServiceError("condition must be new, opened or damaged", 422)
+        unit_price = body.get("unit_price")
+        if unit_price in (None, ""):
+            unit_price = product.get("sale_price")
+        if unit_price in (None, ""):
+            inv = q1(self.conn, "SELECT unit_cost FROM inventory WHERE product_id=? ORDER BY id LIMIT 1", (product["id"],))
+            unit_price = float(inv["unit_cost"]) if inv else 0.0
+        unit_price = float(unit_price or 0)
+        recyclable = (product.get("commerce_type") or "materials") != "food"
+        assess = engines.return_assessment(condition, recyclable)
+        refund = round(unit_price * qty * assess["refund_pct"], 2)
+        code = self._next_doc("returns", "RET")
+        now = engines.now_iso()
+        rid = insert(self.conn, "returns", dict(
+            code=code, sales_order_id=body.get("sales_order_id"), sales_order_item_id=body.get("sales_order_item_id"),
+            product_id=product["id"], customer_name=(body.get("customer_name") or "Customer").strip() or "Customer",
+            qty=qty, condition=condition, reason=(body.get("reason") or "").strip() or None,
+            action=assess["action"], refund_amount=refund, status="processed", listing_id=None,
+            created_at=now, processed_at=now))
+        listing = None
+        if assess["action"] == "restock":
+            inv = q1(self.conn, """SELECT * FROM inventory WHERE product_id=?
+                                   ORDER BY CASE WHEN warehouse LIKE 'Shop%' THEN 0 ELSE 1 END, id LIMIT 1""", (product["id"],))
+            if inv:
+                execute(self.conn, "UPDATE inventory SET on_hand = on_hand + ?, updated_at=? WHERE id=?", (qty, now, inv["id"]))
+                inv_id = inv["id"]
+            else:
+                inv_id = insert(self.conn, "inventory", dict(
+                    product_id=product["id"], warehouse="Returns Bay — Central Yard", lat=53.4808, lon=-2.2426,
+                    on_hand=qty, reserved=0, reorder_point=0, safety_stock=0, max_stock=qty * 3,
+                    unit_cost=round(unit_price * 0.8, 2), avg_daily_usage=0.5, lead_time_days=2, updated_at=now))
+            insert(self.conn, "stock_movements", dict(inventory_id=inv_id, type="in", qty=qty, reference=code,
+                                                     reason="Customer return — restocked", created_at=now))
+        elif assess["action"] == "resell":
+            listing = self._create_listing("return", product, qty, unit_price * 0.8, round(unit_price * 0.7, 2),
+                                           "eBay" if product.get("marketplace_ok") else "Recommerce outlet",
+                                           "resell", code)
+        else:
+            listing = self._create_listing(
+                "return", product, qty, unit_price * 0.8,
+                round(0.08 * unit_price, 2) if assess["action"] == "recycle" else 0.0,
+                "Licensed recycler" if assess["action"] == "recycle" else "Community partner", assess["action"],
+                code, status="recycled" if assess["action"] == "recycle" else "donated")
+        if listing:
+            execute(self.conn, "UPDATE returns SET listing_id=? WHERE id=?", (listing["id"], rid))
+        self._event("ReturnProcessed", "return", rid,
+                    f"{code} processed — {qty:g} × {product['name']} ({assess['label']}), refund £{refund:,.2f}, action: {assess['action_label']}.",
+                    "success")
+        self._audit("returns", "return.process", "return", rid, code)
+        out = next(x for x in self.list_returns() if x["id"] == rid)
+        return {"ok": True, "return": out, "assessment": assess, "refund": refund, "listing": listing}
+
+    def surplus_opportunities(self):
+        rows = []
+        for inv in self._inventory_rows():
+            available = float(inv["on_hand"]) - float(inv["reserved"])
+            max_stock = float(inv["max_stock"] or 0)
+            excess = round(max(0.0, available - max_stock), 2)
+            if excess <= 0:
+                continue
+            product = self._product(inv["product_id"])
+            opts = engines.surplus_options(product, excess, inv["unit_cost"], product.get("sale_price"))
+            rec = next((o for o in opts if o["recommended"]), opts[0])
+            rows.append({
+                "inventory_id": inv["id"], "product_id": inv["product_id"], "product_name": inv["product_name"],
+                "sku": inv.get("sku"), "unit": inv["unit"], "warehouse": inv["warehouse"],
+                "available": round(available, 2), "max_stock": max_stock, "excess_qty": excess,
+                "unit_cost": float(inv["unit_cost"]), "sale_price": product.get("sale_price"),
+                "options": opts, "recommended": rec["action"], "best_recovery": rec["recovery"],
+                "days_of_cover": engines.days_of_cover(available, inv["avg_daily_usage"]),
+            })
+        rows.sort(key=lambda r: r["best_recovery"], reverse=True)
+        return rows
+
+    def act_surplus(self, inventory_id, body):
+        body = body or {}
+        action = str(body.get("action") or "").lower()
+        if action not in ("resell", "reuse", "donate", "recycle"):
+            raise ServiceError("action must be resell, reuse, donate or recycle", 422)
+        inv_row = q1(self.conn, """
+            SELECT i.*, p.name AS product_name, p.sku, p.unit, p.category, p.brand
+            FROM inventory i JOIN products p ON p.id = i.product_id WHERE i.id=?""", (inventory_id,))
+        if not inv_row:
+            raise ServiceError("Unknown inventory item", 404)
+        product = self._product(inv_row["product_id"])
+        available = float(inv_row["on_hand"]) - float(inv_row["reserved"])
+        excess = round(max(0.0, available - float(inv_row["max_stock"] or 0)), 2)
+        if excess <= 0:
+            return {"ok": False, "message": "No surplus above maximum stock at this location"}
+        try:
+            qty = float(body.get("qty") if body.get("qty") not in (None, "") else excess)
+        except (TypeError, ValueError):
+            raise ServiceError("qty must be numeric", 422)
+        if qty <= 0:
+            raise ServiceError("qty must be greater than zero", 422)
+        if qty > excess + 1e-9:
+            return {"ok": False, "message": f"Only {excess:g} surplus units available at this location"}
+        chosen = next(o for o in engines.surplus_options(product, qty, inv_row["unit_cost"], product.get("sale_price"))
+                      if o["action"] == action)
+        now = engines.now_iso()
+        execute(self.conn, "UPDATE inventory SET on_hand = on_hand - ?, updated_at=? WHERE id=?", (qty, now, inventory_id))
+        reasons = {"resell": "Surplus recommerce resale", "reuse": "Surplus redeployed — internal reuse",
+                   "donate": "Surplus donated to community", "recycle": "Surplus sent for recycling"}
+        insert(self.conn, "stock_movements", dict(inventory_id=inventory_id, type="out", qty=qty,
+                                                 reference="RECOMMERCE", reason=reasons[action], created_at=now))
+        channel = {"resell": body.get("channel") or ("eBay" if product.get("marketplace_ok") else "Surplus marketplace"),
+                   "reuse": "Internal transfer", "donate": "Community partner", "recycle": "Licensed recycler"}[action]
+        if action == "resell":
+            asking = round(float(product.get("sale_price") or float(inv_row["unit_cost"]) * 1.15) * 0.6, 2)
+        elif action == "recycle":
+            asking = round(float(inv_row["unit_cost"]) * 0.08, 2)
+        else:
+            asking = round(float(inv_row["unit_cost"]), 2)
+        status = {"resell": "listed", "reuse": "reused", "donate": "donated", "recycle": "recycled"}[action]
+        listing = self._create_listing("surplus", product, qty, float(inv_row["unit_cost"]), asking, channel, action,
+                                       inv_row["warehouse"], inventory_id=inventory_id, status=status)
+        ev = {"resell": "SurplusResold", "reuse": "SurplusReused", "donate": "SurplusDonated", "recycle": "SurplusRecycled"}[action]
+        self._event(ev, "inventory", inventory_id,
+                    f"{qty:g} × {product['name']} from {inv_row['warehouse']} — {chosen['label']} (recovery £{chosen['recovery']:,.2f}, CO₂ saved {chosen['co2_saved_kg']:g} kg).",
+                    "success")
+        self._audit("circular", "surplus." + action, "inventory", inventory_id, f"{qty:g} → {listing['code']}")
+        out_inv = next((x for x in self.list_inventory() if x["id"] == inventory_id), None)
+        return {"ok": True, "action": action, "label": chosen["label"], "qty": qty, "recovery": chosen["recovery"],
+                "co2_saved_kg": chosen["co2_saved_kg"], "landfill_diverted_kg": chosen["landfill_diverted_kg"],
+                "listing": listing, "inventory": out_inv}
+
     def commerce_summary(self):
         prod_rows = q(self.conn, "SELECT * FROM products")
         by_type: dict[str, int] = {}
@@ -553,6 +733,11 @@ class CommerceMixin:
             "contracts": {
                 "total": q1(self.conn, "SELECT COUNT(*) AS c FROM contracts")["c"],
                 "active": q1(self.conn, "SELECT COUNT(*) AS c FROM contracts WHERE status='active' AND date(end_date) >= date('now')")["c"],
+            },
+            "returns": {"total": q1(self.conn, "SELECT COUNT(*) AS c FROM returns")["c"]},
+            "recommerce": {
+                "listings": q1(self.conn, "SELECT COUNT(*) AS c FROM recommerce_listings")["c"],
+                "surplus_items": len(self.surplus_opportunities()),
             },
         }
 

@@ -643,6 +643,64 @@ def price_advice(product: dict, signal: dict, days_available: int | None = None,
 
 
 # --------------------------------------------------------------------------- #
+# 6d. Returns & circular economy (recommerce)
+# --------------------------------------------------------------------------- #
+
+RETURN_CONDITIONS = {
+    "new": {"label": "New / unopened", "refund_pct": 1.0, "action": "restock"},
+    "opened": {"label": "Opened / used", "refund_pct": 0.9, "action": "resell"},
+    "damaged": {"label": "Damaged / faulty", "refund_pct": 0.5, "action": "recycle"},
+}
+
+_RETURN_NOTES = {
+    "restock": "Unopened — goes back into sellable stock at full value.",
+    "resell": "Opened but serviceable — list on the recommerce outlet at a refurbished price.",
+    "recycle": "Damaged — strip for recyclable material recovery.",
+    "donate": "Damaged and not recyclable — donate to community reuse partners.",
+}
+_CIRCULAR_LABELS = {"restock": "Restock", "resell": "Resell", "reuse": "Reuse", "donate": "Donate", "recycle": "Recycle"}
+
+
+def return_assessment(condition: str, recyclable: bool = True) -> dict:
+    """Refund percentage and disposition for a customer return."""
+    cond = (condition or "new").lower()
+    if cond not in RETURN_CONDITIONS:
+        cond = "new"
+    meta = RETURN_CONDITIONS[cond]
+    action = meta["action"]
+    if cond == "damaged" and not recyclable:
+        action = "donate"
+    return {"condition": cond, "label": meta["label"], "refund_pct": meta["refund_pct"],
+            "action": action, "action_label": _CIRCULAR_LABELS[action], "note": _RETURN_NOTES[action]}
+
+
+def surplus_options(product: dict, excess_qty: float, unit_cost: float, sale_price: float | None = None) -> list[dict]:
+    """Circular options for surplus stock with recovery, CO2 and landfill estimates."""
+    q = max(0.0, float(excess_qty))
+    cost = float(unit_cost or 0)
+    sale = float(sale_price) if sale_price else None
+    resale_base = sale if sale else cost * 1.15
+    opts = [
+        {"action": "resell", "label": "Resell", "recovery": round(0.55 * resale_base * q, 2),
+         "co2_saved_kg": round(1.8 * q, 1), "landfill_diverted_kg": round(0.9 * q, 1),
+         "note": "List on the recommerce outlet / marketplace as surplus stock."},
+        {"action": "reuse", "label": "Reuse", "recovery": round(0.8 * cost * q, 2),
+         "co2_saved_kg": round(1.5 * q, 1), "landfill_diverted_kg": round(1.2 * q, 1),
+         "note": "Redeploy to another project or internal use."},
+        {"action": "donate", "label": "Donate", "recovery": 0.0,
+         "co2_saved_kg": round(1.0 * q, 1), "landfill_diverted_kg": round(1.5 * q, 1),
+         "note": "Donate to schools, charities or community groups."},
+        {"action": "recycle", "label": "Recycle", "recovery": round(0.08 * cost * q, 2),
+         "co2_saved_kg": round(0.6 * q, 1), "landfill_diverted_kg": round(2.0 * q, 1),
+         "note": "Send to a licensed recycler for material recovery."},
+    ]
+    best = max(opts, key=lambda o: o["recovery"])
+    for o in opts:
+        o["recommended"] = o is best
+    return opts
+
+
+# --------------------------------------------------------------------------- #
 # 7. Adaptive communications selection
 # --------------------------------------------------------------------------- #
 

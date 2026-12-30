@@ -220,6 +220,11 @@ COMMERCE_INVENTORY = [
          reorder_point=20, safety_stock=10, max_stock=150, unit_cost=5.8, avg_daily_usage=4, lead_time_days=1),
     dict(product_id=2003, warehouse=_COMMERCE_WAREHOUSE["warehouse"], lat=53.4808, lon=-2.2426, on_hand=18, reserved=2,
          reorder_point=15, safety_stock=8, max_stock=80, unit_cost=4.6, avg_daily_usage=2, lead_time_days=1),
+    # surplus stock held above maximum — feeds recommerce proposals
+    dict(product_id=1004, warehouse="Bolton Site Store", lat=53.5780, lon=-2.4210, on_hand=260, reserved=0,
+         reorder_point=20, safety_stock=10, max_stock=120, unit_cost=13.5, avg_daily_usage=1.0, lead_time_days=3),
+    dict(product_id=2004, warehouse="Returns Bay — Central Yard", lat=53.4808, lon=-2.2426, on_hand=24, reserved=0,
+         reorder_point=4, safety_stock=2, max_stock=8, unit_cost=12.5, avg_daily_usage=0.8, lead_time_days=1),
 ]
 
 CHANNELS = [
@@ -475,6 +480,19 @@ def seed_commerce(conn):
         qty=1, unit_price=22.00, interval="monthly", next_delivery=_day(12), status="active",
         deliveries=2, created_at=_stamp(24 * 20)))
 
+    # ---- seeded return + recommerce listing -------------------------------------
+    ret_code = f"RET-{year}-0001"
+    ret_id = insert(conn, "returns", dict(
+        code=ret_code, sales_order_id=None, sales_order_item_id=None, product_id=2002,
+        customer_name="H. Bennett", qty=5, condition="new", reason="Wrong size ordered", action="restock",
+        refund_amount=62.50, status="processed", listing_id=None, created_at=_stamp(26),
+        processed_at=_stamp(25)))
+    rc_code = f"RC-{year}-0001"
+    rc_id = insert(conn, "recommerce_listings", dict(
+        code=rc_code, source="return", inventory_id=None, product_id=2001, qty=1, unit_cost=78.0,
+        asking_price=129.99, recovery_estimate=71.49, channel="eBay", action="resell", status="listed",
+        reference=ret_code, created_at=_stamp(12)))
+
     # ---- events for the new flows ---------------------------------------------
     for etype, agg, agg_id, sev, msg, hours in [
         ("SalesOrderCreated", "sales_order", so1, "info",
@@ -492,6 +510,10 @@ def seed_commerce(conn):
          f"CT-{year}-0002 signed with FreshFarm Foods — 240 bags of coffee locked at £13.80 until {_day(60)}.", 24 * 20),
         ("ContractSigned", "contract", 3, "success",
          f"CT-{year}-0003 signed with PlantHire Direct — 60 hire days at £142.00/day until {_day(120)}.", 24 * 10),
+        ("ReturnProcessed", "return", ret_id, "success",
+         f"{ret_code} processed — 5 × Hi-Vis Vest Class 2 (new), refund £62.50, restocked.", 25),
+        ("SurplusListed", "recommerce", rc_id, "info",
+         f"{rc_code} listed on eBay — returned Cordless Drill 18V at £129.99 (est. recovery £71.49).", 12),
     ]:
         insert(conn, "events", dict(type=etype, aggregate_type=agg, aggregate_id=agg_id, severity=sev,
                                     message=msg, payload="{}", created_at=_stamp(hours)))

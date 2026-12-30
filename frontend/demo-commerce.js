@@ -108,7 +108,9 @@
       bookings: this.t("labour_bookings").length,
       rental_agreements: { total: this.t("rental_agreements").length, active: this.t("rental_agreements").filter((r) => r.status === "active").length },
       subscriptions: { total: this.t("subscriptions").length, active: this.t("subscriptions").filter((s) => s.status === "active").length },
-      contracts: { total: this.t("contracts").length, active: this.t("contracts").filter((c) => c.status === "active" && String(c.end_date) >= new Date().toISOString().slice(0, 10)).length }
+      contracts: { total: this.t("contracts").length, active: this.t("contracts").filter((c) => c.status === "active" && String(c.end_date) >= new Date().toISOString().slice(0, 10)).length },
+      returns: { total: this.t("returns").length },
+      recommerce: { listings: this.t("recommerce_listings").length, surplus_items: this.surplusOpportunities().length }
     };
   };
 
@@ -868,6 +870,142 @@
     return { ok: true, pending_approval: false, subscription: this.listSubscriptions().find((x) => x.id === s.id), order: this.t("orders").find((o) => o.id === orderId), shipment_id: shipId, next_delivery: nxt };
   };
 
+  /* ---------------- returns & recommerce (circular economy) ---------------- */
+  const RETURN_COND = {
+    new: { label: "New / unopened", refund_pct: 1.0, action: "restock" },
+    opened: { label: "Opened / used", refund_pct: 0.9, action: "resell" },
+    damaged: { label: "Damaged / faulty", refund_pct: 0.5, action: "recycle" }
+  };
+  const RETURN_NOTES = { restock: "Unopened — goes back into sellable stock at full value.", resell: "Opened but serviceable — list on the recommerce outlet at a refurbished price.", recycle: "Damaged — strip for recyclable material recovery.", donate: "Damaged and not recyclable — donate to community reuse partners." };
+  const CIRC_LABEL = { restock: "Restock", resell: "Resell", reuse: "Reuse", donate: "Donate", recycle: "Recycle" };
+  proto._returnAssessment = function (condition, recyclable) {
+    let cond = String(condition || "new").toLowerCase();
+    if (!RETURN_COND[cond]) cond = "new";
+    const meta = RETURN_COND[cond];
+    let action = meta.action;
+    if (cond === "damaged" && !recyclable) action = "donate";
+    return { condition: cond, label: meta.label, refund_pct: meta.refund_pct, action, action_label: CIRC_LABEL[action], note: RETURN_NOTES[action] };
+  };
+  proto._surplusOptions = function (product, excessQty, unitCost, salePrice) {
+    const q = Math.max(0, U.num(excessQty)), cost = U.num(unitCost), sale = salePrice === null || salePrice === undefined ? null : U.num(salePrice);
+    const resaleBase = sale !== null ? sale : cost * 1.15;
+    const opts = [
+      { action: "resell", label: "Resell", recovery: U.rnd(0.55 * resaleBase * q, 2), co2_saved_kg: U.rnd(1.8 * q, 1), landfill_diverted_kg: U.rnd(0.9 * q, 1), note: "List on the recommerce outlet / marketplace as surplus stock." },
+      { action: "reuse", label: "Reuse", recovery: U.rnd(0.8 * cost * q, 2), co2_saved_kg: U.rnd(1.5 * q, 1), landfill_diverted_kg: U.rnd(1.2 * q, 1), note: "Redeploy to another project or internal use." },
+      { action: "donate", label: "Donate", recovery: 0, co2_saved_kg: U.rnd(1.0 * q, 1), landfill_diverted_kg: U.rnd(1.5 * q, 1), note: "Donate to schools, charities or community groups." },
+      { action: "recycle", label: "Recycle", recovery: U.rnd(0.08 * cost * q, 2), co2_saved_kg: U.rnd(0.6 * q, 1), landfill_diverted_kg: U.rnd(2.0 * q, 1), note: "Send to a licensed recycler for material recovery." }
+    ];
+    const best = opts.slice().sort((a, b) => b.recovery - a.recovery)[0];
+    opts.forEach((o) => { o.recommended = o === best; });
+    return opts;
+  };
+  proto._nextDoc = function (table, prefix) {
+    const nextId = this.nextId(table);
+    return prefix + "-" + new Date().getFullYear() + "-" + String(nextId).padStart(4, "0");
+  };
+  proto._returnView = function (r) {
+    const p = this.product(r.product_id) || {};
+    return Object.assign({}, r, { product_name: p.name, unit: p.unit, commerce_type: p.commerce_type || "materials" });
+  };
+  proto.listReturns = function () { return this.t("returns").map((r) => this._returnView(r)).sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)) || b.id - a.id); };
+  proto.listRecommerce = function () {
+    return this.t("recommerce_listings").map((rc) => { const p = this.product(rc.product_id) || {}; return Object.assign({}, rc, { product_name: p.name, unit: p.unit, commerce_type: p.commerce_type }); }).sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)) || b.id - a.id);
+  };
+  proto._createListing = function (source, product, qty, unitCost, askingPrice, channel, action, reference, inventoryId, status) {
+    const code = this._nextDoc("recommerce_listings", "RC");
+    const recovery = action === "resell" ? U.rnd(0.55 * U.num(askingPrice) * U.num(qty), 2) : (action === "recycle" ? U.rnd(U.num(askingPrice) * U.num(qty), 2) : 0);
+    const id = this.nextId("recommerce_listings");
+    this.t("recommerce_listings").push({ id, code, source, inventory_id: inventoryId === undefined ? null : inventoryId, product_id: product.id, qty, unit_cost: U.rnd(U.num(unitCost), 2), asking_price: U.rnd(U.num(askingPrice), 2), recovery_estimate: recovery, channel, action, status: status || "listed", reference, created_at: U.nowISO() });
+    const row = Object.assign({}, this.t("recommerce_listings").find((x) => x.id === id)); row.product_name = product.name;
+    return row;
+  };
+  proto.createReturn = function (body) {
+    body = body || {};
+    const product = this.product(body.product_id);
+    if (!product) throw new Error("Unknown product");
+    const qty = Number(body.qty);
+    if (!Number.isFinite(qty)) throw new Error("qty must be numeric");
+    if (!(qty > 0)) throw new Error("qty must be greater than zero");
+    const condition = String(body.condition || "new").toLowerCase();
+    if (!RETURN_COND[condition]) throw new Error("condition must be new, opened or damaged");
+    let unitPrice = body.unit_price;
+    if (unitPrice === null || unitPrice === undefined || unitPrice === "") unitPrice = product.sale_price;
+    if (unitPrice === null || unitPrice === undefined || unitPrice === "") {
+      const inv = this.t("inventory").find((i) => Number(i.product_id) === Number(product.id));
+      unitPrice = inv ? U.num(inv.unit_cost) : 0;
+    }
+    unitPrice = U.num(unitPrice);
+    const recyclable = (product.commerce_type || "materials") !== "food";
+    const assess = this._returnAssessment(condition, recyclable);
+    const refund = U.rnd(unitPrice * qty * assess.refund_pct, 2);
+    const code = this._nextDoc("returns", "RET"), now = U.nowISO();
+    const rid = this.nextId("returns");
+    this.t("returns").push({ id: rid, code, sales_order_id: body.sales_order_id || null, sales_order_item_id: body.sales_order_item_id || null, product_id: product.id, customer_name: String(body.customer_name || "Customer").trim() || "Customer", qty, condition, reason: String(body.reason || "").trim() || null, action: assess.action, refund_amount: refund, status: "processed", listing_id: null, created_at: now, processed_at: now });
+    let listing = null;
+    if (assess.action === "restock") {
+      let inv = this.t("inventory").find((i) => String(i.warehouse).startsWith("Shop") && Number(i.product_id) === Number(product.id)) || this.t("inventory").find((i) => Number(i.product_id) === Number(product.id));
+      let invId;
+      if (inv) { inv.on_hand = U.num(inv.on_hand) + qty; inv.updated_at = now; invId = inv.id; }
+      else {
+        invId = this.nextId("inventory");
+        this.t("inventory").push({ id: invId, product_id: product.id, warehouse: "Returns Bay — Central Yard", lat: 53.4808, lon: -2.2426, on_hand: qty, reserved: 0, reorder_point: 0, safety_stock: 0, max_stock: qty * 3, unit_cost: U.rnd(unitPrice * 0.8, 2), avg_daily_usage: 0.5, lead_time_days: 2, updated_at: now });
+      }
+      this.t("stock_movements").push({ id: this.nextId("stock_movements"), inventory_id: invId, type: "in", qty, reference: code, reason: "Customer return — restocked", created_at: now });
+    } else if (assess.action === "resell") {
+      listing = this._createListing("return", product, qty, unitPrice * 0.8, U.rnd(unitPrice * 0.7, 2), product.marketplace_ok ? "eBay" : "Recommerce outlet", "resell", code, null, "listed");
+    } else {
+      listing = this._createListing("return", product, qty, unitPrice * 0.8, assess.action === "recycle" ? U.rnd(0.08 * unitPrice, 2) : 0, assess.action === "recycle" ? "Licensed recycler" : "Community partner", assess.action, code, null, assess.action === "recycle" ? "recycled" : "donated");
+    }
+    if (listing) { const row = this.t("returns").find((x) => x.id === rid); row.listing_id = listing.id; }
+    this.event("ReturnProcessed", "return", rid, code + " processed — " + qty + " × " + product.name + " (" + assess.label + "), refund " + U.gbp(refund) + ", action: " + assess.action_label + ".", "success");
+    this.audit("returns", "return.process", "return", rid, code);
+    return { ok: true, return: this.listReturns().find((x) => x.id === rid), assessment: assess, refund, listing };
+  };
+  proto.surplusOpportunities = function () {
+    const rows = [];
+    for (const inv of this.inventoryRows()) {
+      const available = U.num(inv.on_hand) - U.num(inv.reserved);
+      const maxStock = U.num(inv.max_stock);
+      const excess = U.rnd(Math.max(0, available - maxStock), 2);
+      if (excess <= 0) continue;
+      const product = this.product(inv.product_id);
+      const opts = this._surplusOptions(product, excess, inv.unit_cost, product.sale_price);
+      const rec = opts.find((o) => o.recommended) || opts[0];
+      rows.push({ inventory_id: inv.id, product_id: inv.product_id, product_name: inv.product_name, sku: inv.sku, unit: inv.unit, warehouse: inv.warehouse, available: U.rnd(available, 2), max_stock: maxStock, excess_qty: excess, unit_cost: U.num(inv.unit_cost), sale_price: product.sale_price, options: opts, recommended: rec.action, best_recovery: rec.recovery, days_of_cover: U.num(inv.avg_daily_usage) > 0 ? U.rnd(available / U.num(inv.avg_daily_usage), 1) : null });
+    }
+    return rows.sort((a, b) => b.best_recovery - a.best_recovery);
+  };
+  proto.actSurplus = function (inventoryId, body) {
+    body = body || {};
+    const action = String(body.action || "").toLowerCase();
+    if (!["resell", "reuse", "donate", "recycle"].includes(action)) throw new Error("action must be resell, reuse, donate or recycle");
+    const inv = this.inventoryRows().find((i) => Number(i.id) === Number(inventoryId));
+    if (!inv) throw new Error("Unknown inventory item");
+    const product = this.product(inv.product_id);
+    const available = U.num(inv.on_hand) - U.num(inv.reserved);
+    const excess = U.rnd(Math.max(0, available - U.num(inv.max_stock)), 2);
+    if (excess <= 0) return { ok: false, message: "No surplus above maximum stock at this location" };
+    const raw = body.qty;
+    const qty = raw === undefined || raw === null || raw === "" ? excess : Number(raw);
+    if (!Number.isFinite(qty)) throw new Error("qty must be numeric");
+    if (!(qty > 0)) throw new Error("qty must be greater than zero");
+    if (qty > excess + 1e-9) return { ok: false, message: "Only " + excess + " surplus units available at this location" };
+    const chosen = this._surplusOptions(product, qty, inv.unit_cost, product.sale_price).find((o) => o.action === action);
+    const now = U.nowISO();
+    const row = this.t("inventory").find((i) => Number(i.id) === Number(inventoryId));
+    row.on_hand = U.num(row.on_hand) - qty; row.updated_at = now;
+    const reasons = { resell: "Surplus recommerce resale", reuse: "Surplus redeployed — internal reuse", donate: "Surplus donated to community", recycle: "Surplus sent for recycling" };
+    this.t("stock_movements").push({ id: this.nextId("stock_movements"), inventory_id: row.id, type: "out", qty, reference: "RECOMMERCE", reason: reasons[action], created_at: now });
+    const channel = action === "resell" ? (body.channel || (product.marketplace_ok ? "eBay" : "Surplus marketplace")) : ({ reuse: "Internal transfer", donate: "Community partner", recycle: "Licensed recycler" })[action];
+    const asking = action === "resell" ? U.rnd((product.sale_price || U.num(inv.unit_cost) * 1.15) * 0.6, 2) : (action === "recycle" ? U.rnd(U.num(inv.unit_cost) * 0.08, 2) : U.rnd(U.num(inv.unit_cost), 2));
+    const status = { resell: "listed", reuse: "reused", donate: "donated", recycle: "recycled" }[action];
+    const listing = this._createListing("surplus", product, qty, U.num(inv.unit_cost), asking, channel, action, inv.warehouse, inv.id, status);
+    const ev = { resell: "SurplusResold", reuse: "SurplusReused", donate: "SurplusDonated", recycle: "SurplusRecycled" }[action];
+    this.event(ev, "inventory", row.id, qty + " × " + product.name + " from " + inv.warehouse + " — " + chosen.label + " (recovery " + U.gbp(chosen.recovery) + ", CO₂ saved " + chosen.co2_saved_kg + " kg).", "success");
+    this.audit("circular", "surplus." + action, "inventory", row.id, qty + " → " + listing.code);
+    return { ok: true, action, label: chosen.label, qty, recovery: chosen.recovery, co2_saved_kg: chosen.co2_saved_kg, landfill_diverted_kg: chosen.landfill_diverted_kg, listing, inventory: this.inventoryView(this.inventoryRows().find((i) => i.id === row.id)) };
+  };
+
   /* ---------------- route wrappers ---------------- */
   const origGet = proto.get, origPost = proto.post;
   proto.get = async function (path, query) {
@@ -892,6 +1030,9 @@
     if (u[0] === "rental-agreements" && u.length === 1) return { ok: true, data: this.listRentalAgreements() };
     if (u[0] === "subscriptions" && u.length === 1) return { ok: true, data: this.listSubscriptions() };
     if (u[0] === "contracts" && u.length === 1) return { ok: true, data: this.listContracts() };
+    if (u[0] === "returns") return { ok: true, data: this.listReturns() };
+    if (u[0] === "recommerce") return { ok: true, data: this.listRecommerce() };
+    if (u[0] === "surplus") return { ok: true, data: this.surplusOpportunities() };
     if (u[0] === "sales-orders" && u.length === 2) { const d = this.salesOrderDetail(Number(u[1])); if (!d) throw new Error("Sales order not found"); return { ok: true, data: d }; }
     return origGet.call(this, path, query);
   };
@@ -907,6 +1048,8 @@
     if (u[0] === "subscriptions" && u[2] === "deliver") return this.deliverSubscription(Number(u[1]));
     if (u[0] === "contracts" && u.length === 1) return this.createContract(b);
     if (u[0] === "contracts" && u[2] === "calloff") return this.calloffContract(Number(u[1]), b);
+    if (u[0] === "returns" && u.length === 1) return this.createReturn(b);
+    if (u[0] === "surplus" && u[2] === "act") return this.actSurplus(Number(u[1]), b);
     return origPost.call(this, path, body);
   };
 })();

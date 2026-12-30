@@ -146,6 +146,12 @@ class Api:
                 return 200, {"ok": True, "data": svc.list_subscriptions()}
             if seg == ["contracts"]:
                 return 200, {"ok": True, "data": svc.list_contracts()}
+            if seg == ["returns"]:
+                return 200, {"ok": True, "data": svc.list_returns()}
+            if seg == ["recommerce"]:
+                return 200, {"ok": True, "data": svc.list_recommerce()}
+            if seg == ["surplus"]:
+                return 200, {"ok": True, "data": svc.surplus_opportunities()}
             if len(seg) == 2 and seg[0] == "sales-orders":
                 d = svc._sales_order_detail(self._int(seg[1]))
                 if not d:
@@ -208,6 +214,10 @@ class Api:
                 return 201, {"ok": True, "data": svc.create_contract(body)}
             if len(seg) == 3 and seg[0] == "contracts" and seg[2] == "calloff":
                 return 200, svc.calloff_contract(self._int(seg[1]), body)
+            if seg == ["returns"]:
+                return 201, svc.create_return(body)
+            if len(seg) == 3 and seg[0] == "surplus" and seg[2] == "act":
+                return 200, svc.act_surplus(self._int(seg[1]), body)
             return 404, {"ok": False, "error": "Endpoint not found"}
 
         return 405, {"ok": False, "error": "Method not allowed"}

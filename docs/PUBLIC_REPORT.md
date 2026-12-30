@@ -1,7 +1,7 @@
 # AI Supply Chain Management System — Public Report
 
 **Genesis-aligned procurement, inventory, logistics and robotics coordination**
-Version 1.4.0 · Public edition
+Version 1.5.0 · Public edition
 
 ---
 
@@ -19,10 +19,10 @@ The build continues a long-running Genesis planning thread covering automated pr
 |---|---|
 | Decision engines | Spec matching, landed cost, multi-criteria scoring, policy evaluation, inventory economics, routing, adaptive communications, all-commerce fulfilment scoring |
 | Service layer | End-to-end workflows, digital-twin simulations, domain events, audit log |
-| Persistence | SQLite, 31 tables — suppliers, offers, RFQs, orders, inventory, logistics, robotics, protocols, policies, plus channels, marketplace_offers, workers, delivery_services, labour_bookings, sales_orders and sales_order_items |
-| API | 62 REST endpoints (stdlib `http.server`), static hosting, CORS, safe path handling |
-| Front end | Mobile-first SPA: 13 workspaces (incl. Commerce, Contracts and Labour & services), SVG charts, agent pipeline, sheets, toasts, dark design system |
-| Quality | 167 automated Python tests + 100 in-app JavaScript checks — engines, service workflows, all-commerce flows, a live HTTP server and every view rendered |
+| Persistence | SQLite, 33 tables — suppliers, offers, RFQs, orders, inventory, logistics, robotics, protocols, policies, plus channels, marketplace_offers, workers, delivery_services, labour_bookings, sales_orders and sales_order_items |
+| API | 67 REST endpoints (stdlib `http.server`), static hosting, CORS, safe path handling |
+| Front end | Mobile-first SPA: 14 workspaces (incl. Commerce, Contracts, Recommerce and Labour & services), SVG charts, agent pipeline, sheets, toasts, dark design system |
+| Quality | 179 automated Python tests + 109 in-app JavaScript checks — engines, service workflows, all-commerce flows, a live HTTP server and every view rendered |
 | Dependencies | **None** — Python 3 standard library + SQLite only |
 
 ---
@@ -40,7 +40,7 @@ The build continues a long-running Genesis planning thread covering automated pr
 | Robotics & comms | ROS 2-aligned fleet abstraction, teleoperation, adaptive selection across Wi-Fi/5G/LoRa/satellite/acoustic/optical. | Fleet scheduler with maintenance and battery guards; 19-protocol matrix and adaptive selection engine. |
 | Resilience | Digital twins to simulate supplier failure, demand spikes, price shocks and transport disruption. | Four-scenario simulator with exposure, failover cost, timeline and mitigation playbook. |
 | Governance | Explainable AI, policy engine, audit, zero-trust security, honest IP provenance — not blind “all patents”. | Every recommendation explains itself; policies are editable; IP entries carry maturity and review flags. |
-| All commerce types | Local shops, online stores, marketplaces like Amazon, food, digital products, labouring jobs, physical parts/materials, delivery services, hire, subscriptions and framework contracts. | Commerce workspace: 12 sales channels, 13 marketplace listings, 8 vetted workers, 8 delivery services, 4 plant-hire lines with deposits/returns/late fees, 3 subscription plans, 3 framework contracts with call-offs, cold-chain and shelf-life checks, instant digital delivery and mixed-item sales orders with AI fulfilment plans. |
+| All commerce types | Local shops, online stores, marketplaces like Amazon, food, digital products, labouring jobs, physical parts/materials, delivery services, hire, subscriptions, framework contracts, returns and recommerce. | Commerce workspace: 12 sales channels, 13 marketplace listings, 8 vetted workers, 8 delivery services, 4 plant-hire lines, 3 subscription plans, 3 framework contracts with call-offs, returns with condition-based refunds, surplus reuse/resell/donate/recycle proposals, cold-chain and shelf-life checks, instant digital delivery and mixed-item sales orders with AI fulfilment plans. |
 | Price intelligence | Market signals should tell us when to buy, wait, lock a price, buy bulk or use an alternative. | `GET /api/market/advice` turns 30/90-day price movement, forecast, volatility and live sourcing facts into one of six recommendations with reasons and a 30-day index chart — embedded in every fulfilment quote. |
 | Genesis alignment | Integrate as modules, not a disconnected app; separate production from research. | Self-contained domain package with stable APIs and events, designed to map onto Genesis modules and adapters. |
 
@@ -57,12 +57,12 @@ Decision engines (pure, no I/O)
 Service layer (SupplyChainService)
   workflows · events · audit · digital twin simulations · explainability
         │
-Persistence — SQLite (31 tables)
+Persistence — SQLite (33 tables)
   suppliers · products · offers · projects · requirements · rfqs · bids · orders
   inventory · stock_movements · shipments · robots · robot_tasks · devices
   protocols · policies · approvals · events · audit_log · ip_registry
         │
-HTTP API (62 endpoints, JSON) + static hosting
+HTTP API (67 endpoints, JSON) + static hosting
         │
 Front end SPA (vanilla JS + CSS design system)
   live API when served over HTTP · identical JS demo engine when offline
@@ -119,15 +119,19 @@ Suggested replenishment covers the reorder gap, lead-time demand and EOQ, capped
 
 For any product/service and sales channel the engine compares **stock** (warehouse or shop stockroom), **supplier purchase orders**, **dropship**, **marketplace listings** (price + shipping + delivery days + rating, with cold-chain and shelf-life eligibility), **instant digital delivery**, **labour bookings** (skill and certification matching from the worker pool) and **transport services**. Options are scored: cost 45%, speed 20%, quality 20%, risk 10%, sustainability 5% — with due-date lateness penalties. Sales orders deduct channel fees (0–25%) and report true margin.
 
-### 3.7 Framework contracts & call-offs
+### 3.7 Returns & recommerce (circular economy)
+
+Customer returns are assessed by condition: **new** restocks at a 100% refund with a stock-movement record; **opened** is listed for resale at 90%; **damaged** is recycled at 50% (donated for non-recyclable food). Surplus stock held above a location's maximum is scored across **resell · reuse · donate · recycle** with recovery value, CO₂ saved and landfill diverted; one action converts the excess into a listing/outcome and draws stock down.
+
+### 3.8 Framework contracts & call-offs
 
 Suppliers and buyers can lock a price and committed volume for a term (e.g. SteelCore 120 t of I-beam at £842.80/t for 90 days). Active contracts with enough remaining volume appear as a **contract** option in fulfilment quotes and switch advice to **Use contract**. A call-off raises a purchase order at the locked rate, respects the policy engine, draws down the commitment and emits `ContractSigned` / `ContractCalledOff`. The **Contracts** workspace shows usage bars, remaining value, expiry and call-off actions.
 
-### 3.8 Rental & recurring commerce
+### 3.9 Rental & recurring commerce
 
 **Rental/hire** lines carry a refundable deposit, a computed return date (per day or week), a daily late fee and a hire-delivery shipment; returning an agreement computes any late fee and the deposit refund. **Subscriptions** are recurring deliveries (weekly/fortnightly/monthly/quarterly) with next-delivery tracking, a delivery counter and pause/resume/cancel controls; “Deliver next” raises the next purchase order and shipment and advances the schedule.
 
-### 3.9 Market intelligence & buying advice
+### 3.10 Market intelligence & buying advice
 
 Every product carries a market signal — 30-day and 90-day change, 30-day forecast, volatility, confidence and liquidity. Combined with live sourcing facts (urgency, reachable price breaks, compatible substitutes, nearby suppliers) the engine issues one clear recommendation: **Buy now**, **Wait**, **Lock price**, **Buy bulk**, **Use alternative** or **Source locally** — with reasons and a 30-day price-index series.
 
@@ -143,6 +147,7 @@ Link-layer protocols are filtered by environment and availability — future tec
 |---|---|
 | **Overview** | KPIs, AI procurement pipeline, low-stock alerts, spend by category, supplier performance, fleet snapshot, live event stream |
 | **Procure** | Requirements, three-step “new requirement” flow, animated seven-agent pipeline, ranked candidates with landed-cost breakdowns, explainable recommendation, excluded offers — for materials, retail, food, digital, labour and transport |
+| **Recommerce** | Returns (RMA) with condition-based refunds and automatic restock/resell/recycle/donate; surplus above maximum with resell/reuse/donate/recycle scored by recovery, CO₂ and landfill; recommerce listings |
 | **Contracts** | Framework agreements with locked prices and committed volumes, usage bars, remaining value, expiry alerts, one-tap call-offs at the contract rate, New contract form |
 | **Commerce** | Fulfilment-options comparison for any product × channel, rental agreements (deposits, returns, late fees), subscriptions (deliver / pause / resume / cancel), market-intelligence advice with a 30-day trend chart (Buy now / Wait / Lock price / Buy bulk / Use alternative / Source locally), sales channels with fee economics, mixed-item sales orders planned and fulfilled in one tap |
 | **Labour & services** | Worker pool with skills, certifications, ratings and day rates; book or release workers; bookings feed the same supply engine |
@@ -197,6 +202,7 @@ The front end automatically uses the live API when served over HTTP and falls ba
 | Logistics | `GET /api/shipments` · `POST /api/logistics/route` |
 | Robotics & comms | `GET /api/robots` · `POST /api/robots/{id}/assign` · `GET /api/robot-tasks` · `GET /api/devices` · `GET /api/protocols` · `POST /api/protocols/select` |
 | All-commerce | `GET /api/channels` · `GET /api/marketplace-offers` · `GET /api/workers` · `GET /api/labour-bookings` · `GET /api/delivery-services` · `GET /api/commerce/summary` · `GET /api/fulfilment/options` · `GET/POST /api/sales-orders` · `GET /api/sales-orders/{id}` · `POST /api/sales-orders/{id}/fulfil` · `POST /api/workers/{id}/book\|release` |
+| Returns & recommerce | `GET /api/returns` · `POST /api/returns` · `GET /api/recommerce` · `GET /api/surplus` · `POST /api/surplus/{id}/act` |
 | Contracts | `GET /api/contracts` · `POST /api/contracts` · `POST /api/contracts/{id}/calloff` |
 | Rentals & subscriptions | `GET /api/rental-agreements` · `POST /api/rental-agreements/{id}/return` · `GET /api/subscriptions` · `POST /api/subscriptions/{id}/status` · `POST /api/subscriptions/{id}/deliver` |
 | Market intelligence | `GET /api/market/signals` · `GET /api/market/advice` (also embedded in every fulfilment quote) |
@@ -210,13 +216,13 @@ The front end automatically uses the live API when served over HTTP and falls ba
 ```bash
 cd backend
 python3 run.py --port 8787 --reset        # live API + front end at http://127.0.0.1:8787
-python3 -m unittest discover -s tests     # 167 tests — engines, service, HTTP, commerce, market, hire, contracts
+python3 -m unittest discover -s tests     # 179 tests — engines, service, HTTP, commerce, market, hire, contracts, returns
 
 python3 tools/export_demo.py              # regenerate frontend/demo-data.js
 python3 ../tools/build_panel.py           # rebuild offline panel + this report
 ```
 
-**Verification:** 167 automated Python tests + 100 in-app JavaScript checks pass on Python 3.14 with SQLite 3.54 and zero third-party packages. Static file serving blocks path traversal; API errors return structured JSON.
+**Verification:** 179 automated Python tests + 109 in-app JavaScript checks pass on Python 3.14 with SQLite 3.54 and zero third-party packages. Static file serving blocks path traversal; API errors return structured JSON.
 
 ---
 

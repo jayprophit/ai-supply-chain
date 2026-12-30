@@ -459,6 +459,41 @@ CREATE TABLE IF NOT EXISTS rental_agreements (
     returned_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS returns (
+    id INTEGER PRIMARY KEY,
+    code TEXT UNIQUE,
+    sales_order_id INTEGER,
+    sales_order_item_id INTEGER,
+    product_id INTEGER REFERENCES products(id),
+    customer_name TEXT,
+    qty REAL,
+    condition TEXT DEFAULT 'new',
+    reason TEXT,
+    action TEXT,
+    refund_amount REAL DEFAULT 0,
+    status TEXT DEFAULT 'processed',
+    listing_id INTEGER,
+    created_at TEXT,
+    processed_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS recommerce_listings (
+    id INTEGER PRIMARY KEY,
+    code TEXT UNIQUE,
+    source TEXT DEFAULT 'surplus',
+    inventory_id INTEGER,
+    product_id INTEGER REFERENCES products(id),
+    qty REAL,
+    unit_cost REAL,
+    asking_price REAL,
+    recovery_estimate REAL DEFAULT 0,
+    channel TEXT,
+    action TEXT DEFAULT 'resell',
+    status TEXT DEFAULT 'listed',
+    reference TEXT,
+    created_at TEXT
+);
+
 CREATE TABLE IF NOT EXISTS contracts (
     id INTEGER PRIMARY KEY,
     code TEXT UNIQUE,
