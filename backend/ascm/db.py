@@ -467,12 +467,17 @@ CREATE TABLE IF NOT EXISTS returns (
     product_id INTEGER REFERENCES products(id),
     customer_name TEXT,
     qty REAL,
+    unit_price REAL,
     condition TEXT DEFAULT 'new',
+    ground TEXT DEFAULT 'change_of_mind',
     reason TEXT,
     action TEXT,
     refund_amount REAL DEFAULT 0,
+    refund_status TEXT DEFAULT 'recorded',
     status TEXT DEFAULT 'processed',
+    approved_by TEXT,
     listing_id INTEGER,
+    quarantine_id INTEGER,
     created_at TEXT,
     processed_at TEXT
 );
@@ -490,6 +495,8 @@ CREATE TABLE IF NOT EXISTS recommerce_listings (
     channel TEXT,
     action TEXT DEFAULT 'resell',
     status TEXT DEFAULT 'listed',
+    published INTEGER DEFAULT 0,
+    basis TEXT,
     reference TEXT,
     created_at TEXT
 );
@@ -524,6 +531,107 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     next_delivery TEXT,
     status TEXT DEFAULT 'active',
     deliveries INTEGER DEFAULT 1,
+    created_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS stock_quarantine (
+    id INTEGER PRIMARY KEY,
+    code TEXT UNIQUE,
+    product_id INTEGER REFERENCES products(id),
+    qty REAL,
+    reason TEXT,
+    source_code TEXT,
+    status TEXT DEFAULT 'quarantined',
+    resolution TEXT,
+    created_at TEXT,
+    resolved_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS supplier_applications (
+    id INTEGER PRIMARY KEY,
+    code TEXT UNIQUE,
+    company_name TEXT,
+    category TEXT,
+    city TEXT,
+    region TEXT,
+    country TEXT DEFAULT 'UK',
+    contact TEXT,
+    certifications TEXT DEFAULT '[]',
+    capabilities TEXT DEFAULT '[]',
+    capacity_units INTEGER,
+    payment_terms TEXT,
+    lead_time_days INTEGER,
+    status TEXT DEFAULT 'submitted',
+    decision_note TEXT,
+    submitted_at TEXT,
+    decided_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS supplier_scorecards (
+    id INTEGER PRIMARY KEY,
+    supplier_id INTEGER,
+    score REAL,
+    grade TEXT,
+    components TEXT DEFAULT '{}',
+    evidence TEXT DEFAULT '[]',
+    methodology TEXT,
+    computed_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS price_history (
+    id INTEGER PRIMARY KEY,
+    product_id INTEGER,
+    supplier_id INTEGER,
+    source TEXT DEFAULT 'offer',
+    unit_price REAL,
+    currency TEXT DEFAULT 'GBP',
+    note TEXT,
+    recorded_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS price_alerts (
+    id INTEGER PRIMARY KEY,
+    product_id INTEGER,
+    kind TEXT,
+    severity TEXT DEFAULT 'info',
+    title TEXT,
+    message TEXT,
+    change_pct REAL DEFAULT 0,
+    old_price REAL,
+    new_price REAL,
+    source TEXT,
+    status TEXT DEFAULT 'open',
+    created_at TEXT,
+    acknowledged_at TEXT,
+    acknowledged_by TEXT
+);
+
+CREATE TABLE IF NOT EXISTS ecosystem_systems (
+    id INTEGER PRIMARY KEY,
+    code TEXT UNIQUE,
+    name TEXT,
+    role TEXT,
+    repo_url TEXT,
+    repo_verified INTEGER DEFAULT 0,
+    language TEXT,
+    license TEXT,
+    default_branch TEXT,
+    last_pushed TEXT,
+    integration_mode TEXT DEFAULT 'adapter_defined',
+    connected INTEGER DEFAULT 0,
+    capabilities TEXT DEFAULT '[]',
+    contract_version TEXT DEFAULT '1.0',
+    notes TEXT
+);
+
+CREATE TABLE IF NOT EXISTS integration_outbox (
+    id INTEGER PRIMARY KEY,
+    code TEXT UNIQUE,
+    system_code TEXT,
+    capability TEXT,
+    request TEXT DEFAULT '{}',
+    response TEXT DEFAULT '{}',
+    status TEXT,
     created_at TEXT
 );
 

@@ -11,19 +11,27 @@ from ascm.service import ServiceError, SupplyChainService  # noqa: E402
 
 class RecommerceEngineTests(unittest.TestCase):
     def test_return_assessment_rules(self):
-        new = engines.return_assessment("new")
+        new = engines.return_assessment("new", "change_of_mind")
         self.assertEqual(new["refund_pct"], 1.0)
         self.assertEqual(new["action"], "restock")
-        opened = engines.return_assessment("opened")
-        self.assertEqual(opened["refund_pct"], 0.9)
+        opened = engines.return_assessment("opened", "change_of_mind")
+        self.assertEqual(opened["refund_pct"], 1.0)   # no automatic deduction purely for opened packaging
         self.assertEqual(opened["action"], "resell")
-        damaged = engines.return_assessment("damaged")
-        self.assertEqual(damaged["refund_pct"], 0.5)
-        self.assertEqual(damaged["action"], "recycle")
-        food = engines.return_assessment("damaged", recyclable=False)
-        self.assertEqual(food["action"], "donate")
-        unknown = engines.return_assessment("weird")
+        damaged = engines.return_assessment("damaged", "change_of_mind")
+        self.assertEqual(damaged["refund_pct"], 0.0)
+        self.assertEqual(damaged["action"], "quarantine")
+        faulty = engines.return_assessment("damaged", "faulty")
+        self.assertEqual(faulty["refund_pct"], 1.0)
+        self.assertTrue(faulty["statutory"])
+        self.assertEqual(faulty["action"], "quarantine")
+        custom = engines.return_assessment("opened", "change_of_mind", {"return_refund_change_of_mind_opened": "0.8"})
+        self.assertEqual(custom["refund_pct"], 0.8)
+        cust_dmg = engines.return_assessment("damaged", "customer_damage")
+        self.assertEqual(cust_dmg["action"], "quarantine")
+        self.assertEqual(cust_dmg["refund_pct"], 0.0)
+        unknown = engines.return_assessment("weird", "bogus")
         self.assertEqual(unknown["condition"], "new")
+        self.assertEqual(unknown["ground"], "change_of_mind")
 
     def test_surplus_options_recommend_by_recovery(self):
         retail = engines.surplus_options({"id": 2001, "marketplace_ok": 1}, 4, 78.0, 149.99)
@@ -124,26 +132,30 @@ class ReturnTests(RecommerceBase):
         mv = self.s.stock_movements(inv_before["id"])[0]
         self.assertEqual(mv["type"], "in")
         self.assertEqual(mv["reference"], res["return"]["code"])
-        self.assertEqual(mv["reason"], "Customer return — restocked")
+        self.assertEqual(mv["reason"], "Customer return — restocked (AVAILABLE)")
 
-    def test_opened_return_lists_for_resale(self):
+    def test_opened_return_creates_internal_listing_full_refund(self):
         res = self.s.create_return({"product_id": 2001, "qty": 1, "condition": "opened", "customer_name": "Tester"})
         self.assertEqual(res["assessment"]["action"], "resell")
-        self.assertEqual(res["refund"], round(149.99 * 0.9, 2))
+        self.assertEqual(res["refund"], 149.99)   # policy-driven, no automatic 10% deduction
         self.assertIsNotNone(res["listing"])
         self.assertEqual(res["listing"]["source"], "return")
         self.assertEqual(res["listing"]["status"], "listed")
-        self.assertEqual(res["listing"]["channel"], "eBay")
+        self.assertEqual(res["listing"]["published"], 0)   # internal record only
+        self.assertIn("not published", res["listing"]["channel"].lower())
         self.assertEqual(res["return"]["listing_id"], res["listing"]["id"])
 
-    def test_damaged_return_recycles_and_food_donates(self):
-        timber = self.s.create_return({"product_id": 1003, "qty": 2, "condition": "damaged"})
-        self.assertEqual(timber["assessment"]["action"], "recycle")
-        self.assertEqual(timber["listing"]["status"], "recycled")
-        self.assertEqual(timber["refund"], round(8.6 * 2 * 0.5, 2))
-        food = self.s.create_return({"product_id": 2005, "qty": 1, "condition": "damaged"})
-        self.assertEqual(food["assessment"]["action"], "donate")
-        self.assertEqual(food["listing"]["status"], "donated")
+    def test_damaged_returns_go_to_quarantine(self):
+        timber = self.s.create_return({"product_id": 1003, "qty": 2, "condition": "damaged", "unit_price": 8.6})
+        self.assertEqual(timber["assessment"]["action"], "quarantine")
+        self.assertIsNone(timber["listing"])
+        self.assertIsNotNone(timber["quarantine"])
+        self.assertEqual(timber["quarantine"]["status"], "quarantined")
+        self.assertEqual(timber["refund"], 0.0)
+        food = self.s.create_return({"product_id": 2005, "qty": 1, "condition": "damaged", "ground": "faulty"})
+        self.assertEqual(food["assessment"]["action"], "quarantine")
+        self.assertEqual(food["refund"], 36.00)   # statutory faulty refund regardless of condition
+        self.assertIsNotNone(food["quarantine"])
 
     def test_return_validation(self):
         with self.assertRaises(ServiceError):
@@ -163,7 +175,8 @@ class ReturnTests(RecommerceBase):
         listings = self.s.list_recommerce()
         self.assertEqual(len(listings), 1)
         self.assertEqual(listings[0]["action"], "resell")
-        self.assertEqual(listings[0]["channel"], "eBay")
+        self.assertEqual(listings[0]["published"], 0)   # internal record, not published externally
+        self.assertIn("not published", listings[0]["channel"].lower())
         summary = self.s.commerce_summary()
         self.assertEqual(summary["returns"]["total"], 1)
         self.assertEqual(summary["recommerce"]["listings"], 1)
@@ -190,7 +203,7 @@ class RecommerceApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["listing"]["status"], "donated")
-        status, payload = self.api.handle("POST", "/api/returns", {}, {"product_id": 2001, "qty": 1, "condition": "opened"})
+        status, payload = self.api.handle("POST", "/api/returns", {}, {"product_id": 2001, "qty": 1, "condition": "opened", "unit_price": 149.99})
         self.assertEqual(status, 201)
         self.assertEqual(payload["assessment"]["action"], "resell")
         status, payload = self.api.handle("GET", "/api/recommerce")

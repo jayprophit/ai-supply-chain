@@ -546,7 +546,7 @@ class CommerceMixin:
             ORDER BY rc.created_at DESC, rc.id DESC""")
 
     def _create_listing(self, source, product, qty, unit_cost, asking_price, channel, action, reference,
-                        inventory_id=None, status="listed"):
+                        inventory_id=None, status="listed", published=0, basis=""):
         code = self._next_doc("recommerce_listings", "RC")
         if action == "resell":
             recovery = round(0.55 * float(asking_price) * float(qty), 2)
@@ -554,17 +554,84 @@ class CommerceMixin:
             recovery = round(float(asking_price) * float(qty), 2)
         else:
             recovery = 0.0
+        basis = basis or ("Estimate: expected recovery = 55% of asking price; CO₂/landfill figures are modelled estimates, not measured." if action == "resell" else "Record only — subject to safety/suitability checks.")
         lid = insert(self.conn, "recommerce_listings", dict(
             code=code, source=source, inventory_id=inventory_id, product_id=product["id"], qty=qty,
             unit_cost=round(float(unit_cost), 2), asking_price=round(float(asking_price), 2),
             recovery_estimate=recovery, channel=channel, action=action, status=status, reference=reference,
-            created_at=engines.now_iso()))
+            published=int(published), basis=basis, created_at=engines.now_iso()))
         row = dict(q1(self.conn, "SELECT * FROM recommerce_listings WHERE id=?", (lid,)))
         row["product_name"] = product["name"]
         return row
 
+    def _return_full(self, rid):
+        row = q1(self.conn, "SELECT * FROM returns WHERE id=?", (rid,))
+        if not row:
+            return None
+        out = self._return_view(row)
+        out["listing"] = q1(self.conn, "SELECT * FROM recommerce_listings WHERE id=?", (row["listing_id"],)) if row.get("listing_id") else None
+        out["quarantine"] = q1(self.conn, "SELECT * FROM stock_quarantine WHERE id=?", (row["quarantine_id"],)) if row.get("quarantine_id") else None
+        return out
+
+    def _dispose_return(self, rid):
+        """Execute the disposition for an authorised return (restock / quarantine / internal listing)."""
+        r = q1(self.conn, "SELECT * FROM returns WHERE id=?", (rid,))
+        if not r:
+            return
+        product = self._product(r["product_id"])
+        now = engines.now_iso()
+        policies = self.policies()
+        action = r["action"]
+        if action == "restock":
+            inv = q1(self.conn, """SELECT * FROM inventory WHERE product_id=?
+                                   ORDER BY CASE WHEN warehouse LIKE 'Shop%' THEN 0 ELSE 1 END, id LIMIT 1""", (product["id"],))
+            if inv:
+                execute(self.conn, "UPDATE inventory SET on_hand = on_hand + ?, updated_at=? WHERE id=?", (r["qty"], now, inv["id"]))
+                inv_id = inv["id"]
+            else:
+                inv_id = insert(self.conn, "inventory", dict(
+                    product_id=product["id"], warehouse="Returns Bay — Central Yard", lat=53.4808, lon=-2.2426,
+                    on_hand=r["qty"], reserved=0, reorder_point=0, safety_stock=0, max_stock=r["qty"] * 3,
+                    unit_cost=round(float(product.get("sale_price") or 10) * 0.8, 2), avg_daily_usage=0.5,
+                    lead_time_days=2, updated_at=now))
+            insert(self.conn, "stock_movements", dict(inventory_id=inv_id, type="in", qty=r["qty"], reference=r["code"],
+                                                     reason="Customer return — restocked (AVAILABLE)", created_at=now))
+        elif action == "quarantine":
+            qcode = self._next_doc("stock_quarantine", "QUA")
+            qid = insert(self.conn, "stock_quarantine", dict(
+                code=qcode, product_id=product["id"], qty=r["qty"],
+                reason=f"{r['ground']} / {r['condition']}", source_code=r["code"], status="quarantined",
+                resolution=None, created_at=now, resolved_at=None))
+            execute(self.conn, "UPDATE returns SET quarantine_id=? WHERE id=?", (qid, rid))
+            self._event("ReturnQuarantined", "return", rid,
+                        f"{r['code']} → {qcode} quarantined — {r['qty']:g} × {product['name']} held for inspection/safety review (no stock release, resale or donation).",
+                        "warning")
+        elif action == "resell":
+            publish = 1 if engines.as_bool(policies.get("allow_external_listings"), False) else 0
+            base = float(r.get("unit_price") or product.get("sale_price") or 0)
+            listing = self._create_listing(
+                "return", product, r["qty"], base * 0.8, round(base * 0.7, 2),
+                "eBay" if product.get("marketplace_ok") and publish else "Internal recommerce (not published)",
+                "resell", r["code"], status="listed", published=publish,
+                basis=("Published via authorised channel; recovery = 55% of asking (estimate)." if publish
+                       else "INTERNAL listing record only — not published to any external marketplace (policy allow_external_listings=false)."))
+            execute(self.conn, "UPDATE returns SET listing_id=? WHERE id=?", (listing["id"], rid))
+
     def create_return(self, body):
-        product = self._product(body.get("product_id"))
+        ground = str(body.get("ground") or "change_of_mind").lower()
+        if ground not in engines.RETURN_GROUNDS:
+            raise ServiceError("ground must be one of: " + ", ".join(engines.RETURN_GROUNDS.keys()), 422)
+        condition = str(body.get("condition") or "new").lower()
+        if condition not in engines.RETURN_CONDITIONS:
+            raise ServiceError("condition must be new, opened or damaged", 422)
+        so_item = None
+        if body.get("sales_order_item_id") not in (None, ""):
+            so_item = q1(self.conn, "SELECT * FROM sales_order_items WHERE id=?", (int(body["sales_order_item_id"]),))
+            if not so_item:
+                raise ServiceError("Unknown sales order item", 404)
+            product = self._product(so_item["product_id"])
+        else:
+            product = self._product(body.get("product_id"))
         if not product:
             raise ServiceError("Unknown product", 404)
         try:
@@ -573,59 +640,137 @@ class CommerceMixin:
             raise ServiceError("qty must be numeric", 422)
         if qty <= 0:
             raise ServiceError("qty must be greater than zero", 422)
-        condition = str(body.get("condition") or "new").lower()
-        if condition not in engines.RETURN_CONDITIONS:
-            raise ServiceError("condition must be new, opened or damaged", 422)
-        unit_price = body.get("unit_price")
-        if unit_price in (None, ""):
-            unit_price = product.get("sale_price")
-        if unit_price in (None, ""):
-            inv = q1(self.conn, "SELECT unit_cost FROM inventory WHERE product_id=? ORDER BY id LIMIT 1", (product["id"],))
-            unit_price = float(inv["unit_cost"]) if inv else 0.0
-        unit_price = float(unit_price or 0)
+        # ---- original transaction price (never inventory cost) ----
+        unit_price = None
+        if so_item is not None:
+            unit_price = float(so_item["unit_price"])
+            so = q1(self.conn, "SELECT * FROM sales_orders WHERE id=?", (so_item["sales_order_id"],)) or {}
+            so_id = so.get("id")
+            item_id = so_item["id"]
+        else:
+            so_id = body.get("sales_order_id")
+            item_id = None
+            if body.get("unit_price") not in (None, ""):
+                unit_price = float(body["unit_price"])
+            elif product.get("sale_price") is not None:
+                unit_price = float(product["sale_price"])
+        if unit_price is None or unit_price <= 0:
+            raise ServiceError("Original transaction price is required for a refund — inventory cost is not used", 422)
+        prior = 0.0
+        if item_id:
+            prior = float(q1(self.conn, "SELECT COALESCE(SUM(refund_amount), 0) AS s FROM returns WHERE sales_order_item_id=? AND status IN ('processed','pending_approval')", (item_id,))["s"] or 0)
+        policies = self.policies()
         recyclable = (product.get("commerce_type") or "materials") != "food"
-        assess = engines.return_assessment(condition, recyclable)
-        refund = round(unit_price * qty * assess["refund_pct"], 2)
+        assess = engines.return_assessment(condition, ground, policies, recyclable)
+        gross = float(unit_price) * qty * assess["refund_pct"]
+        remaining_refundable = None
+        if so_item is not None:
+            line_total = float(unit_price) * float(so_item["qty"] or 0)
+            remaining_refundable = max(0.0, line_total - prior)
+        refund = round(min(gross, remaining_refundable) if remaining_refundable is not None else gross, 2)
+        refund = max(0.0, refund)
+        limit = float(policies.get("return_approval_limit", 250) or 0)
+        requires_approval = refund > limit
         code = self._next_doc("returns", "RET")
         now = engines.now_iso()
+        status = "pending_approval" if requires_approval else "processed"
+        refund_status = "pending_approval" if requires_approval else ("recorded" if refund > 0 else "none")
         rid = insert(self.conn, "returns", dict(
-            code=code, sales_order_id=body.get("sales_order_id"), sales_order_item_id=body.get("sales_order_item_id"),
-            product_id=product["id"], customer_name=(body.get("customer_name") or "Customer").strip() or "Customer",
-            qty=qty, condition=condition, reason=(body.get("reason") or "").strip() or None,
-            action=assess["action"], refund_amount=refund, status="processed", listing_id=None,
-            created_at=now, processed_at=now))
+            code=code, sales_order_id=so_id, sales_order_item_id=item_id, product_id=product["id"],
+            customer_name=(body.get("customer_name") or "Customer").strip() or "Customer",
+            qty=qty, unit_price=round(float(unit_price), 2), condition=condition, ground=ground,
+            reason=(body.get("reason") or "").strip() or None, action=assess["action"],
+            refund_amount=refund, refund_status=refund_status, status=status, approved_by=None,
+            listing_id=None, quarantine_id=None, created_at=now,
+            processed_at=None if requires_approval else now))
+        if requires_approval:
+            self._event("ReturnApprovalRequested", "return", rid,
+                        f"{code} — refund £{refund:,.2f} exceeds approval limit £{limit:,.0f}; disposition and refund held pending human approval.",
+                        "warning")
+        else:
+            self._dispose_return(rid)
+        self._audit("returns", "return.create", "return", rid, f"{code} {ground}/{condition} refund {refund}")
+        out = self._return_full(rid)
+        return {"ok": True, "return": out, "assessment": assess, "refund": refund, "prior_refunds": round(prior, 2),
+                "requires_approval": requires_approval, "listing": out.get("listing"), "quarantine": out.get("quarantine")}
+
+    def approve_return(self, rid, actor="J. Powell"):
+        r = q1(self.conn, "SELECT * FROM returns WHERE id=?", (rid,))
+        if not r:
+            raise ServiceError("Unknown return", 404)
+        if r["status"] != "pending_approval":
+            return {"ok": False, "message": f"Return is {r['status']}, not awaiting approval"}
+        execute(self.conn, "UPDATE returns SET status='processed', approved_by=?, refund_status=?, processed_at=? WHERE id=?",
+                (actor, "recorded" if float(r["refund_amount"] or 0) > 0 else "none", engines.now_iso(), rid))
+        self._dispose_return(rid)
+        self._event("ReturnApproved", "return", rid,
+                    f"{r['code']} approved by {actor} — refund £{float(r['refund_amount'] or 0):,.2f} recorded (record only, no payment initiated).",
+                    "success")
+        self._audit(actor, "return.approve", "return", rid, r["code"])
+        return {"ok": True, "return": self._return_full(rid)}
+
+    def reject_return(self, rid, actor="J. Powell", reason="Rejected"):
+        r = q1(self.conn, "SELECT * FROM returns WHERE id=?", (rid,))
+        if not r:
+            raise ServiceError("Unknown return", 404)
+        if r["status"] != "pending_approval":
+            return {"ok": False, "message": f"Return is {r['status']}, not awaiting approval"}
+        execute(self.conn, "UPDATE returns SET status='rejected', refund_status='rejected', approved_by=? WHERE id=?", (actor, rid))
+        self._event("ReturnRejected", "return", rid, f"{r['code']} rejected by {actor}: {reason}", "warning")
+        self._audit(actor, "return.reject", "return", rid, reason)
+        return {"ok": True, "return": self._return_full(rid)}
+
+    def list_quarantine(self, status=None):
+        sql = "SELECT q.*, p.name AS product_name, p.unit FROM stock_quarantine q LEFT JOIN products p ON p.id = q.product_id"
+        if status:
+            return q(self.conn, sql + " WHERE q.status=? ORDER BY q.id DESC", (status,))
+        return q(self.conn, sql + " ORDER BY q.id DESC")
+
+    def resolve_quarantine(self, qid, body):
+        body = body or {}
+        action = str(body.get("action") or "").lower()
+        if action not in ("restock", "repair", "refurbish", "resale", "donate", "recycle", "dispose"):
+            raise ServiceError("action must be restock, repair, refurbish, resale, donate, recycle or dispose", 422)
+        row = q1(self.conn, "SELECT * FROM stock_quarantine WHERE id=?", (qid,))
+        if not row:
+            raise ServiceError("Unknown quarantine item", 404)
+        if row["status"] != "quarantined":
+            return {"ok": False, "message": f"Quarantine item is already {row['status']}"}
+        product = self._product(row["product_id"])
+        now = engines.now_iso()
+        policies = self.policies()
         listing = None
-        if assess["action"] == "restock":
-            inv = q1(self.conn, """SELECT * FROM inventory WHERE product_id=?
-                                   ORDER BY CASE WHEN warehouse LIKE 'Shop%' THEN 0 ELSE 1 END, id LIMIT 1""", (product["id"],))
+        if action == "restock":
+            inv = q1(self.conn, "SELECT * FROM inventory WHERE product_id=? ORDER BY id LIMIT 1", (product["id"],))
             if inv:
-                execute(self.conn, "UPDATE inventory SET on_hand = on_hand + ?, updated_at=? WHERE id=?", (qty, now, inv["id"]))
+                execute(self.conn, "UPDATE inventory SET on_hand = on_hand + ?, updated_at=? WHERE id=?", (row["qty"], now, inv["id"]))
                 inv_id = inv["id"]
             else:
-                inv_id = insert(self.conn, "inventory", dict(
-                    product_id=product["id"], warehouse="Returns Bay — Central Yard", lat=53.4808, lon=-2.2426,
-                    on_hand=qty, reserved=0, reorder_point=0, safety_stock=0, max_stock=qty * 3,
-                    unit_cost=round(unit_price * 0.8, 2), avg_daily_usage=0.5, lead_time_days=2, updated_at=now))
-            insert(self.conn, "stock_movements", dict(inventory_id=inv_id, type="in", qty=qty, reference=code,
-                                                     reason="Customer return — restocked", created_at=now))
-        elif assess["action"] == "resell":
-            listing = self._create_listing("return", product, qty, unit_price * 0.8, round(unit_price * 0.7, 2),
-                                           "eBay" if product.get("marketplace_ok") else "Recommerce outlet",
-                                           "resell", code)
-        else:
-            listing = self._create_listing(
-                "return", product, qty, unit_price * 0.8,
-                round(0.08 * unit_price, 2) if assess["action"] == "recycle" else 0.0,
-                "Licensed recycler" if assess["action"] == "recycle" else "Community partner", assess["action"],
-                code, status="recycled" if assess["action"] == "recycle" else "donated")
-        if listing:
-            execute(self.conn, "UPDATE returns SET listing_id=? WHERE id=?", (listing["id"], rid))
-        self._event("ReturnProcessed", "return", rid,
-                    f"{code} processed — {qty:g} × {product['name']} ({assess['label']}), refund £{refund:,.2f}, action: {assess['action_label']}.",
-                    "success")
-        self._audit("returns", "return.process", "return", rid, code)
-        out = next(x for x in self.list_returns() if x["id"] == rid)
-        return {"ok": True, "return": out, "assessment": assess, "refund": refund, "listing": listing}
+                inv_id = insert(self.conn, "inventory", dict(product_id=product["id"], warehouse="Returns Bay — Central Yard",
+                                                               lat=53.4808, lon=-2.2426, on_hand=row["qty"], reserved=0,
+                                                               reorder_point=0, safety_stock=0, max_stock=row["qty"] * 3,
+                                                               unit_cost=round(float(product.get("sale_price") or 10) * 0.8, 2),
+                                                               avg_daily_usage=0.5, lead_time_days=2, updated_at=now))
+            insert(self.conn, "stock_movements", dict(inventory_id=inv_id, type="in", qty=row["qty"], reference=row["code"],
+                                                     reason="Quarantine released — restocked (AVAILABLE)", created_at=now))
+        elif action == "resale":
+            publish = 1 if engines.as_bool(policies.get("allow_external_listings"), False) else 0
+            base = float(product.get("sale_price") or 0) or 10.0
+            listing = self._create_listing("quarantine", product, row["qty"], base * 0.6, round(base * 0.6, 2),
+                                           "eBay" if product.get("marketplace_ok") and publish else "Internal recommerce (not published)",
+                                           "resell", row["code"], published=publish)
+        status = {"restock": "released_stock", "repair": "released_repair", "refurbish": "released_refurbish",
+                  "resale": "resolved_resale", "donate": "resolved_donate", "recycle": "resolved_recycle",
+                  "dispose": "resolved_dispose"}[action]
+        execute(self.conn, "UPDATE stock_quarantine SET status=?, resolution=?, resolved_at=? WHERE id=?",
+                (status, (body.get("note") or action).strip() or action, now, qid))
+        self._event("QuarantineResolved", "quarantine", qid, f"{row['code']} resolved — {action} ({status}); {row['qty']:g} × {product['name']}.", "success")
+        self._audit("warehouse", "quarantine.resolve", "quarantine", qid, f"{row['code']} → {action}")
+        out = q1(self.conn, "SELECT * FROM stock_quarantine WHERE id=?", (qid,))
+        return {"ok": True, "quarantine": out, "listing": listing, "action": action}
+
+    def list_returns_full(self):
+        return [self._return_full(r["id"]) for r in q(self.conn, "SELECT id FROM returns ORDER BY created_at DESC, id DESC")]
 
     def surplus_opportunities(self):
         rows = []
@@ -689,8 +834,13 @@ class CommerceMixin:
         else:
             asking = round(float(inv_row["unit_cost"]), 2)
         status = {"resell": "listed", "reuse": "reused", "donate": "donated", "recycle": "recycled"}[action]
+        basis = ("Estimate: recovery/CO₂/landfill are modelled estimates (see option method), not measured; internal record only (policy allow_external_listings=false)."
+                 if not engines.as_bool(self.policies().get("allow_external_listings"), False)
+                 else "Published via authorised channel; recovery/CO₂/landfill are modelled estimates.")
         listing = self._create_listing("surplus", product, qty, float(inv_row["unit_cost"]), asking, channel, action,
-                                       inv_row["warehouse"], inventory_id=inventory_id, status=status)
+                                       inv_row["warehouse"], inventory_id=inventory_id, status=status,
+                                       published=1 if (action == "resell" and engines.as_bool(self.policies().get("allow_external_listings"), False)) else 0,
+                                       basis=basis)
         ev = {"resell": "SurplusResold", "reuse": "SurplusReused", "donate": "SurplusDonated", "recycle": "SurplusRecycled"}[action]
         self._event(ev, "inventory", inventory_id,
                     f"{qty:g} × {product['name']} from {inv_row['warehouse']} — {chosen['label']} (recovery £{chosen['recovery']:,.2f}, CO₂ saved {chosen['co2_saved_kg']:g} kg).",
@@ -700,6 +850,308 @@ class CommerceMixin:
         return {"ok": True, "action": action, "label": chosen["label"], "qty": qty, "recovery": chosen["recovery"],
                 "co2_saved_kg": chosen["co2_saved_kg"], "landfill_diverted_kg": chosen["landfill_diverted_kg"],
                 "listing": listing, "inventory": out_inv}
+
+    # ------------------------------------------------------------------ #
+    # Supplier onboarding & scorecards (WP-ASCM-002)
+    # ------------------------------------------------------------------ #
+    def _cat_median_price(self, product_id):
+        rows = q(self.conn, "SELECT unit_price FROM offers WHERE product_id=?", (product_id,))
+        prices = sorted(float(r["unit_price"]) for r in rows)
+        if not prices:
+            return None
+        return prices[len(prices) // 2]
+
+    def supplier_scorecard(self, supplier_id, persist=True):
+        s = self._supplier(int(supplier_id))
+        if not s:
+            raise ServiceError("Unknown supplier", 404)
+        sup_offers = q(self.conn, "SELECT * FROM offers WHERE supplier_id=?", (s["id"],))
+        ratios = []
+        for o in sup_offers:
+            med = self._cat_median_price(o["product_id"])
+            if med and float(o["unit_price"]) > 0:
+                ratios.append(min(1.0, med / float(o["unit_price"])))
+        price_ratio = round(sum(ratios) / len(ratios), 4) if ratios else 0.5
+        order_count = q1(self.conn, "SELECT COUNT(*) AS c FROM orders WHERE supplier_id=?", (s["id"],))["c"]
+        sc = engines.supplier_scorecard(s, price_ratio, len(sup_offers), order_count)
+        now = engines.now_iso()
+        if persist:
+            sid = insert(self.conn, "supplier_scorecards", dict(
+                supplier_id=s["id"], score=sc["score"], grade=sc["grade"], components=json.dumps(sc["components"]),
+                evidence=json.dumps(sc["evidence"]), methodology=sc["methodology"], computed_at=now))
+            sc["snapshot_id"] = sid
+        sc["computed_at"] = now
+        sc["supplier"] = {"id": s["id"], "name": s["name"], "city": s["city"], "category": s["category"],
+                          "preferred": s["preferred"], "offers": len(sup_offers), "orders": order_count}
+        return sc
+
+    def list_scorecards(self):
+        rows = []
+        for s in q(self.conn, "SELECT id FROM suppliers ORDER BY id"):
+            try:
+                sc = self.supplier_scorecard(s["id"], persist=False)
+            except Exception:
+                continue
+            rows.append({"supplier_id": s["id"], "name": sc["supplier"]["name"], "city": sc["supplier"]["city"],
+                         "category": sc["supplier"]["category"], "preferred": sc["supplier"]["preferred"],
+                         "score": sc["score"], "grade": sc["grade"], "components": sc["components"],
+                         "offers": sc["supplier"]["offers"], "orders": sc["supplier"]["orders"]})
+        rows.sort(key=lambda r: r["score"], reverse=True)
+        return rows
+
+    def list_supplier_applications(self):
+        out = []
+        for r in q(self.conn, "SELECT * FROM supplier_applications ORDER BY id DESC"):
+            row = dict(r)
+            row["certifications"] = engines.jloads(row.get("certifications"), [])
+            row["capabilities"] = engines.jloads(row.get("capabilities"), [])
+            out.append(row)
+        return out
+
+    def _qualification_checks(self, app):
+        checks = []
+        def chk(rule, passed, detail): checks.append({"rule": rule, "passed": bool(passed), "detail": detail})
+        certs = app.get("certifications") or []
+        chk("at_least_one_certification", len(certs) >= 1, f"{len(certs)} certification(s)")
+        chk("capacity_declared", int(app.get("capacity_units") or 0) >= 100, f"capacity {app.get('capacity_units') or 0} units/month (min 100)")
+        chk("lead_time_within_14d", int(app.get("lead_time_days") or 3) <= 14, f"lead time {app.get('lead_time_days') or 3} day(s) (max 14)")
+        return checks
+
+    def onboard_supplier(self, body):
+        name = str(body.get("company_name") or "").strip()
+        category = str(body.get("category") or "").strip()
+        city = str(body.get("city") or "").strip()
+        if not name or not category or not city:
+            raise ServiceError("company_name, category and city are required", 422)
+        certs = engines.jloads(body.get("certifications"), []) if isinstance(body.get("certifications"), str) else (body.get("certifications") or [])
+        caps = engines.jloads(body.get("capabilities"), []) if isinstance(body.get("capabilities"), str) else (body.get("capabilities") or [])
+        try:
+            cap = int(body.get("capacity_units") or 0)
+            lead = int(body.get("lead_time_days") or 3)
+        except (TypeError, ValueError):
+            raise ServiceError("capacity_units and lead_time_days must be integers", 422)
+        code = self._next_doc("supplier_applications", "SA")
+        app = dict(code=code, company_name=name, category=category, city=city, region=body.get("region") or "",
+                   country=body.get("country") or "UK", contact=body.get("contact") or None,
+                   certifications=json.dumps(certs), capabilities=json.dumps(caps), capacity_units=cap,
+                   payment_terms=body.get("payment_terms") or "30 days net", lead_time_days=lead,
+                   status="submitted", decision_note=None, submitted_at=engines.now_iso(), decided_at=None)
+        checks = self._qualification_checks({"certifications": certs, "capacity_units": cap, "lead_time_days": lead})
+        passed = all(c["passed"] for c in checks)
+        app["status"] = "qualified" if passed else "in_review"
+        app["decision_note"] = "Auto-qualified on declared evidence — claims pending verification." if passed else "Awaiting review: " + "; ".join(c["detail"] for c in checks if not c["passed"])
+        app["decided_at"] = engines.now_iso() if passed else None
+        aid = insert(self.conn, "supplier_applications", app)
+        supplier = self._create_supplier_from_app(aid, app) if passed else None
+        self._event("SupplierApplicationReceived" if not passed else "SupplierQualified", "supplier", supplier["id"] if supplier else aid,
+                    f"{code} {name} — {'qualified and added to supply base (declared claims unverified)' if passed else 'submitted for review'}.", "success" if passed else "info")
+        self._audit("procurement", "supplier.onboard", "supplier_application", aid, code)
+        out = next(x for x in self.list_supplier_applications() if x["id"] == aid)
+        return {"ok": True, "application": out, "checks": checks, "supplier": supplier}
+
+    def _create_supplier_from_app(self, aid, app):
+        if app.get("supplier_id"):
+            return self._supplier(app["supplier_id"])
+        nid = (q1(self.conn, "SELECT COALESCE(MAX(id), 0) AS m FROM suppliers")["m"]) + 1
+        certs = engines.jloads(app.get("certifications"), [])
+        row = dict(id=nid, name=app["company_name"], category=app["category"], city=app["city"], region=app.get("region") or "",
+                   country=app.get("country") or "UK", lat=None, lon=None, rating=3.8, on_time_rate=0.85, quality_score=0.84,
+                   risk_score=0.22, preferred=0, banned=0, lead_time_days=int(app.get("lead_time_days") or 3), delivery=1,
+                   pickup=1, certifications=json.dumps(certs), sustainability=0.5, monthly_capacity_units=int(app.get("capacity_units") or 0),
+                   contact=app.get("contact"), since=str(engines.now_dt().year))
+        insert(self.conn, "suppliers", row)
+        execute(self.conn, "UPDATE supplier_applications SET status='qualified', decided_at=COALESCE(decided_at, ?) WHERE id=?", (engines.now_iso(), aid))
+        return self._supplier(nid)
+
+    def decide_supplier_application(self, aid, body):
+        body = body or {}
+        decision = str(body.get("decision") or "").lower()
+        if decision not in ("qualified", "rejected"):
+            raise ServiceError("decision must be qualified or rejected", 422)
+        app = q1(self.conn, "SELECT * FROM supplier_applications WHERE id=?", (aid,))
+        if not app:
+            raise ServiceError("Unknown supplier application", 404)
+        if app["status"] == "rejected":
+            return {"ok": False, "message": "Application already rejected"}
+        note = (body.get("note") or "").strip() or decision
+        supplier = None
+        if decision == "qualified":
+            supplier = self._create_supplier_from_app(aid, app)
+            execute(self.conn, "UPDATE supplier_applications SET decision_note=?, decided_at=? WHERE id=?", (note, engines.now_iso(), aid))
+            self._event("SupplierQualified", "supplier", supplier["id"], f"{app['code']} {app['company_name']} qualified by {body.get('actor') or 'reviewer'}.", "success")
+        else:
+            execute(self.conn, "UPDATE supplier_applications SET status='rejected', decision_note=?, decided_at=? WHERE id=?", (note, engines.now_iso(), aid))
+            self._event("SupplierRejected", "supplier_application", aid, f"{app['code']} {app['company_name']} rejected: {note}", "warning")
+        self._audit(body.get("actor") or "reviewer", "supplier.decide", "supplier_application", aid, decision)
+        out = next(x for x in self.list_supplier_applications() if x["id"] == aid)
+        return {"ok": True, "application": out, "supplier": supplier}
+
+    # ------------------------------------------------------------------ #
+    # Price intelligence & alerts (WP-ASCM-003)
+    # ------------------------------------------------------------------ #
+    def list_price_history(self, product_id=None, limit=100):
+        if product_id:
+            return q(self.conn, "SELECT * FROM price_history WHERE product_id=? ORDER BY recorded_at DESC, id DESC LIMIT ?", (int(product_id), limit))
+        return q(self.conn, "SELECT * FROM price_history ORDER BY recorded_at DESC, id DESC LIMIT ?", (limit,))
+
+    def list_price_alerts(self, status=None):
+        sql = """SELECT a.*, p.name AS product_name, p.unit, p.sku FROM price_alerts a
+                 LEFT JOIN products p ON p.id = a.product_id"""
+        if status:
+            return q(self.conn, sql + " WHERE a.status=? ORDER BY a.created_at DESC, a.id DESC", (status,))
+        return q(self.conn, sql + " ORDER BY CASE a.status WHEN 'open' THEN 0 ELSE 1 END, a.created_at DESC, a.id DESC")
+
+    def scan_price_alerts(self):
+        policies = self.policies()
+        threshold = float(policies.get("price_alert_threshold_pct", 5) or 5)
+        created = []
+        existing = q(self.conn, "SELECT product_id, kind, new_price, title, status FROM price_alerts WHERE status='open'")
+        def dup(product_id, kind, new_price, title_part=""):
+            for e in existing:
+                if e["product_id"] == product_id and e["kind"] == kind and (title_part and title_part in (e["title"] or "") or not title_part and e["new_price"] is not None and new_price is not None and abs(float(e["new_price"]) - float(new_price)) < 0.005):
+                    return True
+            return False
+        now = engines.now_iso()
+        today = engines.today_date()
+        for o in q(self.conn, """SELECT o.*, s.name AS supplier_name, p.name AS product_name, p.unit FROM offers o
+                                 JOIN suppliers s ON s.id=o.supplier_id JOIN products p ON p.id=o.product_id
+                                 WHERE s.banned=0"""):
+            hist = q1(self.conn, "SELECT * FROM price_history WHERE product_id=? AND supplier_id=? AND source='offer' ORDER BY recorded_at DESC, id DESC LIMIT 1", (o["product_id"], o["supplier_id"]))
+            if hist and float(hist["unit_price"] or 0) > 0:
+                old = float(hist["unit_price"]); new = float(o["unit_price"])
+                pct = round((new - old) / old * 100.0, 2)
+                if abs(pct) >= threshold and not dup(o["product_id"], "price_rise" if pct > 0 else "price_drop", new, o["supplier_name"]):
+                    kind = "price_rise" if pct > 0 else "price_drop"
+                    title = f"{o['supplier_name']}: {o['product_name']} {'+' if pct > 0 else ''}{pct:.1f}%"
+                    sev = "warning" if pct > 0 else "success"
+                    aid = insert(self.conn, "price_alerts", dict(product_id=o["product_id"], kind=kind, severity=sev, title=title,
+                        message=f"{o['supplier_name']} moved {o['product_name']} from £{old:,.2f} to £{new:,.2f} ({pct:+.1f}%) vs recorded history ({hist['recorded_at'][:10]}). Source: supplier offer feed.",
+                        change_pct=pct, old_price=old, new_price=new, source="offer_feed", status="open", created_at=now))
+                    created.append(aid)
+            exp = engines.parse_date(o.get("valid_until"))
+            if exp and 0 <= (exp - today).days <= 14 and not dup(o["product_id"], "offer_expiring", None, o["supplier_name"]):
+                aid = insert(self.conn, "price_alerts", dict(product_id=o["product_id"], kind="offer_expiring", severity="warning",
+                    title=f"Offer expiring: {o['supplier_name']} — {o['product_name']}",
+                    message=f"{o['supplier_name']}'s offer for {o['product_name']} expires {o['valid_until']} ({(exp - today).days} day(s)). Source: offer validity date.",
+                    change_pct=0, old_price=None, new_price=float(o["unit_price"]), source="offer_feed", status="open", created_at=now))
+                created.append(aid)
+        for m in q(self.conn, """SELECT m.*, p.name AS product_name FROM market_signals m JOIN products p ON p.id=m.product_id"""):
+            c30 = float(m.get("change_30d") or 0)
+            if abs(c30) >= 8 and not dup(m["product_id"], "market_move", None, "market trend"):
+                kind = "market_move"
+                aid = insert(self.conn, "price_alerts", dict(product_id=m["product_id"], kind=kind, severity="warning" if c30 > 0 else "info",
+                    title=f"Market trend: {m['product_name']} {c30:+.1f}% (30d)",
+                    message=f"{m['product_name']} market index moved {c30:+.1f}% over 30 days (forecast {float(m.get('forecast_30d') or 0):+.1f}%). Source: market_signals (modelled).",
+                    change_pct=c30, old_price=None, new_price=None, source="market_signals", status="open", created_at=now))
+                created.append(aid)
+        self._event("PriceAlertsScanned", "pricing", 0, f"Price scan complete — {len(created)} new alert(s) at ±{threshold:g}% threshold.", "info")
+        self._audit("pricing", "price_alerts.scan", "pricing", 0, f"{len(created)} created")
+        return {"ok": True, "created": len(created), "threshold_pct": threshold, "alerts": self.list_price_alerts("open")}
+
+    def ack_price_alert(self, alert_id, body):
+        body = body or {}
+        action = str(body.get("action") or "acknowledge").lower()
+        if action not in ("acknowledge", "dismiss"):
+            raise ServiceError("action must be acknowledge or dismiss", 422)
+        a = q1(self.conn, "SELECT * FROM price_alerts WHERE id=?", (alert_id,))
+        if not a:
+            raise ServiceError("Unknown price alert", 404)
+        status = "acknowledged" if action == "acknowledge" else "dismissed"
+        execute(self.conn, "UPDATE price_alerts SET status=?, acknowledged_at=?, acknowledged_by=? WHERE id=?",
+                (status, engines.now_iso(), body.get("actor") or "user", alert_id))
+        return {"ok": True, "alert": q1(self.conn, "SELECT * FROM price_alerts WHERE id=?", (alert_id,))}
+
+    # ------------------------------------------------------------------ #
+    # Ecosystem integration contracts (WP-ASCM-007/008) — honest mode
+    # ------------------------------------------------------------------ #
+    def list_integration_systems(self):
+        out = []
+        for r in q(self.conn, "SELECT * FROM ecosystem_systems ORDER BY id"):
+            row = dict(r); row["capabilities"] = engines.jloads(row.get("capabilities"), [])
+            out.append(row)
+        return out
+
+    def integration_contracts(self):
+        return {
+            "contract_version": "ascm-federation/1.0",
+            "service_identity": {"service": "ai-supply-chain", "version": __import__("ascm").__version__, "tenant": "demo"},
+            "principles": ["AI proposes; policy and humans authorise.", "External systems are never treated as connected without a verified endpoint.",
+                           "Consequential actions (purchases, refunds, contracts, listings) require authorisation."],
+            "capabilities": [
+                {"code": "genesis.demand_forecast", "system": "genesis", "fallback": "deterministic local forecast from inventory usage", "consequential": False},
+                {"code": "genesis.supplier_compare", "system": "genesis", "fallback": "local supplier scorecards", "consequential": False},
+                {"code": "genesis.risk_assessment", "system": "genesis", "fallback": "local supplier/twin risk metrics", "consequential": False},
+                {"code": "mat.material_lookup", "system": "mat", "fallback": "local product spec + certifications catalogue only", "consequential": False},
+                {"code": "financial.cost_analysis", "system": "financial_ai", "fallback": "local spend summary from orders", "consequential": False},
+                {"code": "agent_bridge.execute_task", "system": "agent_bridge", "fallback": "queued outbox request — NOT executed (no live Agent Bridge endpoint)", "consequential": True},
+                {"code": "agent_bridge_comm.publish_event", "system": "agent_bridge_comm", "fallback": "recorded locally — not published to the comms queue", "consequential": True},
+                {"code": "passive_incomes.recommerce_opportunity", "system": "passive_incomes", "fallback": "local surplus recovery options", "consequential": False},
+                {"code": "blockchain.anchor_attestation", "system": "blockchain_3d", "fallback": "local audit hash only — nothing written on-chain", "consequential": True},
+            ],
+        }
+
+    def ping_integration_system(self, code):
+        row = q1(self.conn, "SELECT * FROM ecosystem_systems WHERE code=?", (code,))
+        if not row:
+            raise ServiceError("Unknown ecosystem system", 404)
+        if row["repo_verified"]:
+            detail = (f"Repository artefact verified ({row['language']}, {row['license']}). "
+                      "No live service endpoint is configured or reachable from this deployment — integration mode: adapter_defined.")
+        else:
+            detail = "Repository not verified and no live endpoint configured — integration mode: adapter_defined."
+        return {"ok": True, "system": code, "name": row["name"], "connected": False, "mode": "adapter_defined",
+                "repo_verified": bool(row["repo_verified"]), "detail": detail,
+                "contract_version": row["contract_version"], "checked_at": engines.now_iso()}
+
+    def invoke_integration(self, body):
+        body = body or {}
+        code = str(body.get("capability") or "")
+        system_code = str(body.get("system_code") or "")
+        contracts = self.integration_contracts()["capabilities"]
+        cap = next((c for c in contracts if c["code"] == code), None)
+        if not cap:
+            raise ServiceError("Unknown integration capability", 404)
+        payload = body.get("payload") or {}
+        result = None; status = "completed_local_fallback"; honest = "Local deterministic fallback — external system not contacted."
+        if code == "genesis.demand_forecast":
+            rows = []
+            for inv in self._inventory_rows()[:5]:
+                usage = float(inv["avg_daily_usage"] or 0)
+                rows.append({"product": inv["product_name"], "warehouse": inv["warehouse"], "avg_daily_usage": usage,
+                             "forecast_7d": engines.demand_forecast(usage, 7), "forecast_30d": engines.demand_forecast(usage, 30),
+                             "days_of_cover": engines.days_of_cover(float(inv["on_hand"]) - float(inv["reserved"]), usage)})
+            result = {"method": "deterministic_moving_average", "items": rows}
+        elif code == "genesis.supplier_compare":
+            result = {"method": "local_scorecards", "suppliers": self.list_scorecards()[:6]}
+        elif code == "genesis.risk_assessment":
+            result = {"method": "local_signals", "suppliers": [{"name": s["name"], "risk_score": s["risk_score"], "on_time_rate": s["on_time_rate"]} for s in q(self.conn, "SELECT name, risk_score, on_time_rate FROM suppliers ORDER BY risk_score DESC LIMIT 5")]}
+        elif code == "mat.material_lookup":
+            pid = payload.get("product_id")
+            p = self._product(pid) if pid else None
+            result = {"method": "local_catalogue_only", "material": ({"id": p["id"], "name": p["name"], "spec": p["spec"], "certifications": p["certifications"]} if p else None),
+                      "note": "MAT material science database not connected."}
+        elif code == "financial.cost_analysis":
+            orders = q(self.conn, "SELECT COALESCE(SUM(landed_cost),0) AS total, COUNT(*) AS n FROM orders WHERE status NOT IN ('rejected','cancelled')")
+            result = {"method": "local_orders_summary", "total_committed_cost": round(float(orders[0]["total"] or 0), 2), "orders": orders[0]["n"]}
+        elif code == "passive_incomes.recommerce_opportunity":
+            result = {"method": "local_surplus", "surplus": self.surplus_opportunities()}
+        elif code in ("agent_bridge.execute_task", "agent_bridge_comm.publish_event", "blockchain.anchor_attestation"):
+            status = "queued_not_executed"; honest = "Consequential external action is NOT executed — recorded in outbox only; requires an authorised live endpoint."
+            result = {"queued": True, "reason": "no live endpoint configured", "capability": code, "payload_keys": sorted(list(payload.keys()))}
+        else:
+            status = "unavailable"; result = None
+        ocode = self._next_doc("integration_outbox", "IOT")
+        oid = insert(self.conn, "integration_outbox", dict(code=ocode, system_code=cap["system"], capability=code,
+                     request=json.dumps(payload), response=json.dumps(result or {}), status=status, created_at=engines.now_iso()))
+        self._event("IntegrationInvoked", "integration", oid, f"{ocode} {code} → {status} ({honest})", "info")
+        return {"ok": True, "outbox": {"id": oid, "code": ocode, "status": status, "system": cap["system"], "capability": code},
+                "status": status, "result": result, "connected": False, "honest_note": honest, "consequential": cap["consequential"]}
+
+    def list_integration_outbox(self, limit=40):
+        rows = q(self.conn, "SELECT * FROM integration_outbox ORDER BY id DESC LIMIT ?", (limit,))
+        for r in rows:
+            r["request"] = engines.jloads(r.get("request"), {}); r["response"] = engines.jloads(r.get("response"), {})
+        return rows
 
     def commerce_summary(self):
         prod_rows = q(self.conn, "SELECT * FROM products")
@@ -738,7 +1190,10 @@ class CommerceMixin:
             "recommerce": {
                 "listings": q1(self.conn, "SELECT COUNT(*) AS c FROM recommerce_listings")["c"],
                 "surplus_items": len(self.surplus_opportunities()),
+                "quarantine_open": q1(self.conn, "SELECT COUNT(*) AS c FROM stock_quarantine WHERE status='quarantined'")["c"],
             },
+            "price_alerts_open": q1(self.conn, "SELECT COUNT(*) AS c FROM price_alerts WHERE status='open'")["c"],
+            "supplier_applications": q1(self.conn, "SELECT COUNT(*) AS c FROM supplier_applications")["c"],
         }
 
     # ------------------------------------------------------------------ #

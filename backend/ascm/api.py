@@ -147,7 +147,26 @@ class Api:
             if seg == ["contracts"]:
                 return 200, {"ok": True, "data": svc.list_contracts()}
             if seg == ["returns"]:
-                return 200, {"ok": True, "data": svc.list_returns()}
+                return 200, {"ok": True, "data": svc.list_returns_full()}
+            if seg == ["quarantine"]:
+                return 200, {"ok": True, "data": svc.list_quarantine(query.get("status"))}
+            if seg == ["suppliers", "scorecards"]:
+                return 200, {"ok": True, "data": svc.list_scorecards()}
+            if len(seg) == 3 and seg[0] == "suppliers" and seg[2] == "scorecard":
+                return 200, {"ok": True, "data": svc.supplier_scorecard(self._int(seg[1]))}
+            if seg == ["supplier-applications"]:
+                return 200, {"ok": True, "data": svc.list_supplier_applications()}
+            if seg == ["price-alerts"]:
+                return 200, {"ok": True, "data": svc.list_price_alerts(query.get("status"))}
+            if seg == ["price-history"]:
+                pid = self._int(query["product_id"], "product_id") if "product_id" in query else None
+                return 200, {"ok": True, "data": svc.list_price_history(pid, limit)}
+            if seg == ["integration", "systems"]:
+                return 200, {"ok": True, "data": svc.list_integration_systems()}
+            if seg == ["integration", "contracts"]:
+                return 200, {"ok": True, "data": svc.integration_contracts()}
+            if seg == ["integration", "outbox"]:
+                return 200, {"ok": True, "data": svc.list_integration_outbox(limit)}
             if seg == ["recommerce"]:
                 return 200, {"ok": True, "data": svc.list_recommerce()}
             if seg == ["surplus"]:
@@ -216,6 +235,24 @@ class Api:
                 return 200, svc.calloff_contract(self._int(seg[1]), body)
             if seg == ["returns"]:
                 return 201, svc.create_return(body)
+            if len(seg) == 3 and seg[0] == "returns" and seg[2] == "approve":
+                return 200, svc.approve_return(self._int(seg[1]), body.get("actor") or "J. Powell")
+            if len(seg) == 3 and seg[0] == "returns" and seg[2] == "reject":
+                return 200, svc.reject_return(self._int(seg[1]), body.get("actor") or "J. Powell", body.get("reason") or "Rejected")
+            if len(seg) == 3 and seg[0] == "quarantine" and seg[2] == "resolve":
+                return 200, svc.resolve_quarantine(self._int(seg[1]), body)
+            if seg == ["suppliers", "onboard"]:
+                return 201, svc.onboard_supplier(body)
+            if len(seg) == 3 and seg[0] == "supplier-applications" and seg[2] == "decide":
+                return 200, svc.decide_supplier_application(self._int(seg[1]), body)
+            if seg == ["price-alerts", "scan"]:
+                return 200, svc.scan_price_alerts()
+            if len(seg) == 3 and seg[0] == "price-alerts" and seg[2] == "ack":
+                return 200, svc.ack_price_alert(self._int(seg[1]), body)
+            if len(seg) == 4 and seg[0] == "integration" and seg[1] == "systems" and seg[3] == "ping":
+                return 200, svc.ping_integration_system(seg[2])
+            if seg == ["integration", "invoke"]:
+                return 200, svc.invoke_integration(body)
             if len(seg) == 3 and seg[0] == "surplus" and seg[2] == "act":
                 return 200, svc.act_surplus(self._int(seg[1]), body)
             return 404, {"ok": False, "error": "Endpoint not found"}

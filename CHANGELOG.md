@@ -2,6 +2,37 @@
 
 All notable changes to **AI Supply Chain** (the AI Supply Chain Management System).
 
+## [1.6.0] — 2026-12-30 · Hardening, supplier intelligence, price alerts & federation contracts
+
+### Added / changed (WP-ASCM-001 · 002 · 003 · 007/008 artefacts)
+- **Returns hardening**: 13 editable return policies (refund % by ground/condition, `return_approval_limit`,
+  `allow_external_listings`, `price_alert_threshold_pct`). Return grounds: change of mind, faulty, warranty,
+  transit damage, customer damage, recall, wrong item, commercial. Statutory grounds refund per policy
+  regardless of condition and route to **quarantine** (`stock_quarantine`, QUA codes) — never straight to
+  stock/resale/donation/recycling. Refund base is the original transaction price (sales-order item or explicit
+  price or sale price — **never inventory cost**), capped by prior refunds on the same line, gated by approval
+  limit (`pending_approval` → `POST /api/returns/{id}/approve|reject`), recorded only (no payment initiated).
+  Quarantine resolution: restock · repair · refurbish · resale · donate · recycle · dispose.
+  Listings now carry `published` (0 = internal record only) and `basis` (methodology note); external publication
+  only when `allow_external_listings` is authorised.
+- **Supplier onboarding & scorecards**: `supplier_applications` (SA- codes, qualification checks, decisions) and
+  `supplier_scorecards` snapshots; versioned methodology `ascm-supplier-scorecard/1.0` with per-metric evidence,
+  weights, A–D grades and explicit uncertainty for self-declared claims.
+- **Price intelligence**: `price_history` (58-offer 30-day baseline) and `price_alerts` (seeded + scan);
+  scan detects ±5% offer moves, offers expiring within 14 days and market moves ≥ 8%; acknowledge/dismiss.
+- **Federation contracts (honest)**: `ecosystem_systems` registry (11 systems; GitHub metadata verified for
+  Genesis, Agent Bridge and agent-bridge-comm — Python, AGPL-3.0-only), `integration_contracts()` manifest,
+  `ping_integration_system()` (connected=false, adapter_defined), `invoke_integration()` with deterministic local
+  fallbacks and `integration_outbox` where consequential actions are `queued_not_executed`.
+- Tables 33 → 40; endpoints 67 → 85; tests 196 Python (+ 112 in-app JS checks).
+- Runtime patch: wrong-item grounds restock (100% refund) while faulty/warranty/transit/recall/customer-damage quarantine.
+
+### Honest limitations
+- No live Genesis / Agent Bridge / Agent Bridge Comm service endpoints are configured; repository metadata was
+  verified via GitHub but functional cross-repository execution is NOT demonstrated.
+- Refunds and listings are record-only; no payments or external marketplace publications are performed.
+- UI for supplier scorecards/onboarding, price alerts and integration centre is API-first in this increment.
+
 ## [1.5.0] — 2026-12-30 · Returns & recommerce (circular economy)
 
 ### Added

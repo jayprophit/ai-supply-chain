@@ -6,7 +6,7 @@ import json
 from datetime import timedelta
 
 from . import engines
-from .db import insert
+from .db import insert, q
 
 
 def _j(v):
@@ -480,6 +480,48 @@ def seed_commerce(conn):
         qty=1, unit_price=22.00, interval="monthly", next_delivery=_day(12), status="active",
         deliveries=2, created_at=_stamp(24 * 20)))
 
+    # ---- price history snapshots (30 days ago) — baseline for price alerts ----------
+    for o in q(conn, "SELECT * FROM offers ORDER BY id"):
+        factor = 1.0 + (((int(o["product_id"]) * 37 + int(o["supplier_id"]) * 11) % 13) - 6) / 100.0
+        insert(conn, "price_history", dict(product_id=o["product_id"], supplier_id=o["supplier_id"], source="offer",
+                                           unit_price=round(float(o["unit_price"]) / factor, 2), currency="GBP",
+                                           note="Historic offer snapshot (seeded)", recorded_at=_stamp(24 * 30)))
+    insert(conn, "price_alerts", dict(product_id=1001, kind="price_rise", severity="warning",
+                                      title="Market trend: Structural Steel I-Beam 203×133×25 +6.5% (30d)",
+                                      message="Steel I-beam market index moved +6.5% over 30 days (forecast +4.2%). Source: market_signals (modelled).",
+                                      change_pct=6.5, old_price=100.0, new_price=106.5, source="market_signals", status="open",
+                                      created_at=_stamp(5)))
+    insert(conn, "price_alerts", dict(product_id=1006, kind="offer_expiring", severity="warning",
+                                      title="Offer expiring: VoltLine Electrical — LED Site Floodlight 100W",
+                                      message="VoltLine Electrical's offer for LED Site Floodlight 100W expires in 10 days. Source: offer validity date.",
+                                      change_pct=0, old_price=None, new_price=79.0, source="offer_feed", status="open",
+                                      created_at=_stamp(3)))
+    # ---- ecosystem registry (verified against GitHub metadata 2026-12-30) ----------
+    for code, name, role, repo_url, verified, lang, lic, branch, pushed, caps, notes in [
+        ("agent_bridge", "Agent Bridge", "Governed operational execution", "https://github.com/jayprophit/Agent-Bridge", 1, "Python", "AGPL-3.0-only", "main", "2026-12-30T04:40:00Z",
+         ["agent_bridge.execute_task"], "Repository metadata verified via GitHub API; no live endpoint configured — adapter contract only."),
+        ("agent_bridge_comm", "Agent Bridge Comm", "Communication, events and acknowledgements", "https://github.com/jayprophit/agent-bridge-comm", 1, "Python", "AGPL-3.0-only", "main", "2026-12-30T05:41:15Z",
+         ["agent_bridge_comm.publish_event"], "Owner-attended comms queue; repository verified; NOT written to by this deployment."),
+        ("genesis", "Genesis", "Forecasting, reasoning and intelligent recommendations", "https://github.com/jayprophit/Genesis", 1, "Python", "AGPL-3.0-only", "main", "2026-12-30T05:42:35Z",
+         ["genesis.demand_forecast", "genesis.supplier_compare", "genesis.risk_assessment"], "Repository metadata verified; reasoning calls use local deterministic fallbacks until an endpoint is configured."),
+        ("hive_mind", "Hive Mind", "Collaborative research and supply chain optimisation", "https://github.com/jayprophit/Hive-Mind", 0, None, None, None, None, [], "Repository not verified; adapter contract defined."),
+        ("aetherius_one", "Aetherius ONE", "Engineering and product development", "https://github.com/jayprophit/Aetherius-ONE", 0, None, None, None, None, [], "Repository not verified; adapter contract defined."),
+        ("aetherius_os", "Aetherius OS", "Native application and shared platform services", "https://github.com/jayprophit/Aetherius-OS", 0, None, None, None, None, [], "Repository not verified; adapter contract defined."),
+        ("ergynth", "Ergynth", "Autonomous business and operational management", "https://github.com/jayprophit/Ergynth", 0, None, None, None, None, [], "Repository not verified; adapter contract defined."),
+        ("financial_ai", "Financial AI System", "Costs, accounting, financial analysis and budgets", "https://github.com/jayprophit/Financial-AI-System", 0, None, None, None, None,
+         ["financial.cost_analysis"], "Repository not verified; local deterministic spend analysis fallback."),
+        ("passive_incomes", "Passive Incomes", "Commercial opportunities, products and recommerce", "https://github.com/jayprophit/Passive-Incomes", 0, None, None, None, None,
+         ["passive_incomes.recommerce_opportunity"], "Repository not verified; local surplus/recommerce fallback."),
+        ("blockchain_3d", "3D Blockchain", "Product provenance, attestations and custody records", "https://github.com/jayprophit/3D-Blockchain", 0, None, None, None, None,
+         ["blockchain.anchor_attestation"], "Repository not verified; no on-chain writes; never place personal data on immutable ledgers."),
+        ("mat", "MAT", "Material properties, alternatives and sustainable material selection", "https://github.com/jayprophit/MAT", 0, None, None, None, None,
+         ["mat.material_lookup"], "Repository not verified; local product spec/certification catalogue fallback."),
+    ]:
+        insert(conn, "ecosystem_systems", dict(code=code, name=name, role=role, repo_url=repo_url, repo_verified=verified,
+                                                language=lang, license=lic, default_branch=branch, last_pushed=pushed,
+                                                integration_mode="adapter_defined", connected=0, capabilities=_j(caps),
+                                                contract_version="ascm-federation/1.0", notes=notes))
+
     # ---- seeded return + recommerce listing -------------------------------------
     ret_code = f"RET-{year}-0001"
     ret_id = insert(conn, "returns", dict(
@@ -490,7 +532,8 @@ def seed_commerce(conn):
     rc_code = f"RC-{year}-0001"
     rc_id = insert(conn, "recommerce_listings", dict(
         code=rc_code, source="return", inventory_id=None, product_id=2001, qty=1, unit_cost=78.0,
-        asking_price=129.99, recovery_estimate=71.49, channel="eBay", action="resell", status="listed",
+        asking_price=129.99, recovery_estimate=71.49, channel="Internal recommerce (not published)", action="resell",
+        status="listed", published=0, basis="INTERNAL listing record only — not published to any external marketplace (policy allow_external_listings=false).",
         reference=ret_code, created_at=_stamp(12)))
 
     # ---- events for the new flows ---------------------------------------------
@@ -513,7 +556,7 @@ def seed_commerce(conn):
         ("ReturnProcessed", "return", ret_id, "success",
          f"{ret_code} processed — 5 × Hi-Vis Vest Class 2 (new), refund £62.50, restocked.", 25),
         ("SurplusListed", "recommerce", rc_id, "info",
-         f"{rc_code} listed on eBay — returned Cordless Drill 18V at £129.99 (est. recovery £71.49).", 12),
+         f"{rc_code} created as an INTERNAL recommerce listing — returned Cordless Drill 18V at £129.99 (not published externally).", 12),
     ]:
         insert(conn, "events", dict(type=etype, aggregate_type=agg, aggregate_id=agg_id, severity=sev,
                                     message=msg, payload="{}", created_at=_stamp(hours)))

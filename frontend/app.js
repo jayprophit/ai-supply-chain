@@ -359,7 +359,9 @@
     const body = '<form id="return-form">' +
       '<div class="field"><label>Product</label><select id="rt-product" class="input">' + products.map((p) => '<option value="' + p.id + '">' + esc(p.name) + " (" + esc(p.unit) + ")" + (p.sale_price ? " · " + gbp2(p.sale_price) : "") + "</option>").join("") + "</select></div>" +
       '<div class="field-row"><div class="field"><label>Quantity</label><input id="rt-qty" class="input" type="number" min="0.01" step="any" value="1" required inputmode="decimal"></div>' +
-      '<div class="field"><label>Condition</label><select id="rt-condition" class="input"><option value="new">New / unopened — 100% → restock</option><option value="opened">Opened / used — 90% → resell</option><option value="damaged">Damaged / faulty — 50% → recycle/donate</option></select></div></div>' +
+      '<div class="field"><label>Condition</label><select id="rt-condition" class="input"><option value="new">New / unopened</option><option value="opened">Opened / used</option><option value="damaged">Damaged / faulty</option></select></div></div>' +
+      '<div class="field"><label>Return ground (drives refund policy)</label><select id="rt-ground" class="input"><option value="change_of_mind">Change of mind (policy %)</option><option value="faulty">Faulty / not as described (statutory 100%)</option><option value="warranty">Warranty claim (100%)</option><option value="transit_damage">Transit damage (100%)</option><option value="wrong_item">Incorrect item delivered (100%)</option><option value="recall">Product recall / safety (100%)</option><option value="customer_damage">Customer damage (0% default)</option><option value="commercial">Commercial / B2B (policy %)</option></select></div>' +
+      '<div class="report-callout" style="margin-bottom:10px">Faulty, warranty, transit-damage, recall and wrong-item returns always go to quarantine for inspection — never straight to stock, resale or donation. Refunds are recorded only; no payment is initiated.</div>' +
       '<div class="field"><label>Customer</label><input id="rt-customer" class="input" value="Walk-in customer"></div>' +
       '<div class="field"><label>Reason (optional)</label><input id="rt-reason" class="input" placeholder="e.g. Wrong size / faulty on arrival"></div>' +
       '<button class="btn block" type="submit">' + icon("refresh") + "Process return</button></form>";
@@ -708,13 +710,14 @@
         return;
       }
       if (form.id === "return-form") {
-        const body = { product_id: Number(document.getElementById("rt-product").value), qty: Number(document.getElementById("rt-qty").value), condition: document.getElementById("rt-condition").value, customer_name: document.getElementById("rt-customer").value, reason: document.getElementById("rt-reason").value };
+        const body = { product_id: Number(document.getElementById("rt-product").value), qty: Number(document.getElementById("rt-qty").value), condition: document.getElementById("rt-condition").value, ground: (document.getElementById("rt-ground") || {}).value || "change_of_mind", customer_name: document.getElementById("rt-customer").value, reason: document.getElementById("rt-reason").value };
         if (!(body.qty > 0)) { toast("Quantity must be greater than zero", "error"); return; }
         const btn = form.querySelector('button[type="submit"]'); const restore = busy(btn, "Processing");
         try {
           const res = await apiPost("/returns", body);
           ASCM.closeSheet();
-          toast(res.return.code + " processed — refund " + gbp2(res.refund) + " · " + res.assessment.action_label + (res.listing ? " · " + res.listing.code + " " + res.listing.status : ""), "success");
+          if (res.requires_approval) toast(res.return.code + " — refund " + gbp2(res.refund) + " needs approval (limit exceeded); disposition held", "info");
+          else toast(res.return.code + " processed — refund " + gbp2(res.refund) + " · " + res.assessment.action_label + (res.quarantine ? " · " + res.quarantine.code + " quarantined" : "") + (res.listing ? " · " + res.listing.code + " " + res.listing.status : ""), "success");
           await loadCurrent(false);
         } catch (err) { restore(); handleError(err); }
         return;

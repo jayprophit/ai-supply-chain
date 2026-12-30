@@ -1422,7 +1422,7 @@ class SupplyChainService(CommerceMixin):
             maturity[row["maturity"]] = maturity.get(row["maturity"], 0) + 1
         return {
             "system": "AI Supply Chain Management System",
-            "version": "1.5.0",
+            "version": "1.6.0",
             "generated_at": engines.now_iso(),
             "stats": {
                 "suppliers": q1(self.conn, "SELECT COUNT(*) AS c FROM suppliers")["c"],
@@ -1464,7 +1464,13 @@ class SupplyChainService(CommerceMixin):
                 "GET /api/subscriptions", "POST /api/subscriptions/{id}/status", "POST /api/subscriptions/{id}/deliver",
                 "GET /api/contracts", "POST /api/contracts", "POST /api/contracts/{id}/calloff",
                 "GET /api/returns", "POST /api/returns", "GET /api/recommerce", "GET /api/surplus",
-                "POST /api/surplus/{id}/act",
+                "POST /api/surplus/{id}/act", "POST /api/returns/{id}/approve", "POST /api/returns/{id}/reject",
+                "GET /api/quarantine", "POST /api/quarantine/{id}/resolve",
+                "GET /api/suppliers/scorecards", "GET /api/suppliers/{id}/scorecard", "POST /api/suppliers/onboard",
+                "GET /api/supplier-applications", "POST /api/supplier-applications/{id}/decide",
+                "GET /api/price-alerts", "POST /api/price-alerts/scan", "POST /api/price-alerts/{id}/ack", "GET /api/price-history",
+                "GET /api/integration/systems", "GET /api/integration/contracts", "POST /api/integration/systems/{code}/ping",
+                "POST /api/integration/invoke", "GET /api/integration/outbox",
             ],
             "maturity_labels": {
                 "production": "Production ready", "beta": "Beta", "experimental": "Experimental",

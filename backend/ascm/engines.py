@@ -646,32 +646,79 @@ def price_advice(product: dict, signal: dict, days_available: int | None = None,
 # 6d. Returns & circular economy (recommerce)
 # --------------------------------------------------------------------------- #
 
-RETURN_CONDITIONS = {
-    "new": {"label": "New / unopened", "refund_pct": 1.0, "action": "restock"},
-    "opened": {"label": "Opened / used", "refund_pct": 0.9, "action": "resell"},
-    "damaged": {"label": "Damaged / faulty", "refund_pct": 0.5, "action": "recycle"},
+RETURN_GROUNDS = {
+    "change_of_mind": "Change of mind",
+    "faulty": "Faulty / not as described",
+    "warranty": "Warranty claim",
+    "transit_damage": "Transit damage",
+    "customer_damage": "Customer damage",
+    "recall": "Product recall / safety",
+    "wrong_item": "Incorrect item delivered",
+    "commercial": "Commercial / B2B return",
 }
-
+STATUTORY_GROUNDS = ("faulty", "warranty", "transit_damage", "recall", "wrong_item")
+RETURN_CONDITIONS = ("new", "opened", "damaged")
+INSPECTION_ACTION = "quarantine"
+_CIRCULAR_LABELS = {"restock": "Restock", "resell": "Resell", "reuse": "Reuse", "donate": "Donate",
+                    "recycle": "Recycle", "quarantine": "Quarantine / inspect"}
 _RETURN_NOTES = {
-    "restock": "Unopened — goes back into sellable stock at full value.",
-    "resell": "Opened but serviceable — list on the recommerce outlet at a refurbished price.",
-    "recycle": "Damaged — strip for recyclable material recovery.",
-    "donate": "Damaged and not recyclable — donate to community reuse partners.",
+    "restock": "Returns to available stock at full value.",
+    "resell": "Serviceable used item — queued for an INTERNAL recommerce listing record.",
+    "quarantine": "Not released to stock or resale — held in quarantine for inspection / safety review.",
+    "recycle": "Sent for material recovery after safety checks.",
+    "donate": "Donated only after suitability and safety checks.",
 }
-_CIRCULAR_LABELS = {"restock": "Restock", "resell": "Resell", "reuse": "Reuse", "donate": "Donate", "recycle": "Recycle"}
 
 
-def return_assessment(condition: str, recyclable: bool = True) -> dict:
-    """Refund percentage and disposition for a customer return."""
-    cond = (condition or "new").lower()
+def _pnum(policies: dict, key: str, default: float) -> float:
+    try:
+        return float((policies or {}).get(key, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def return_assessment(condition: str = "new", ground: str = "change_of_mind", policies: dict | None = None,
+                      recyclable: bool = True) -> dict:
+    """Policy-driven return assessment.
+
+    Refund percentages live in editable policies (demonstration defaults, not universal law).
+    Statutory-style grounds (faulty, warranty, transit damage, recall, wrong item) refund per policy
+    regardless of condition, and always route to QUARANTINE for inspection — never straight to stock,
+    resale, donation or recycling. Customer-damage grounds quarantine too. Opened change-of-mind
+    returns carry no automatic deduction; resale listing is an internal record unless the
+    allow_external_listings policy explicitly enables publication.
+    """
+    policies = policies or {}
+    cond = str(condition or "new").lower()
     if cond not in RETURN_CONDITIONS:
         cond = "new"
-    meta = RETURN_CONDITIONS[cond]
-    action = meta["action"]
-    if cond == "damaged" and not recyclable:
-        action = "donate"
-    return {"condition": cond, "label": meta["label"], "refund_pct": meta["refund_pct"],
-            "action": action, "action_label": _CIRCULAR_LABELS[action], "note": _RETURN_NOTES[action]}
+    gr = str(ground or "change_of_mind").lower()
+    if gr not in RETURN_GROUNDS:
+        gr = "change_of_mind"
+    statutory = gr in STATUTORY_GROUNDS
+
+    if gr == "change_of_mind":
+        defaults = {"new": 1.0, "opened": 1.0, "damaged": 0.0}
+        pct = _pnum(policies, f"return_refund_change_of_mind_{cond}", defaults[cond])
+    else:
+        pct = _pnum(policies, f"return_refund_{gr}", 1.0 if statutory else 0.0)
+    pct = round(max(0.0, min(1.0, pct)), 4)
+
+    if gr in ("faulty", "warranty", "transit_damage", "recall") or gr == "customer_damage":
+        action = "quarantine"
+    elif gr == "wrong_item" or ((gr in ("change_of_mind", "commercial")) and cond == "new"):
+        action = "restock"
+    elif cond == "opened":
+        action = "resell"
+    else:
+        action = "quarantine"
+
+    return {
+        "condition": cond, "ground": gr, "ground_label": RETURN_GROUNDS[gr], "refund_pct": pct,
+        "statutory": statutory, "action": action, "action_label": _CIRCULAR_LABELS[action],
+        "requires_inspection": action == "quarantine", "note": _RETURN_NOTES[action],
+        "policy_driven": True,
+    }
 
 
 def surplus_options(product: dict, excess_qty: float, unit_cost: float, sale_price: float | None = None) -> list[dict]:
@@ -698,6 +745,48 @@ def surplus_options(product: dict, excess_qty: float, unit_cost: float, sale_pri
     for o in opts:
         o["recommended"] = o is best
     return opts
+
+
+# --------------------------------------------------------------------------- #
+# 6e. Supplier scorecard (evidence-bearing, methodology versioned)
+# --------------------------------------------------------------------------- #
+
+SCORECARD_WEIGHTS = {"quality": 0.25, "delivery": 0.20, "price": 0.15, "risk": 0.15,
+                     "sustainability": 0.10, "responsiveness": 0.10, "compliance": 0.05}
+SCORECARD_METHODOLOGY = "ascm-supplier-scorecard/1.0 (weights quality .25 delivery .20 price .15 risk .15 sustainability .10 responsiveness .10 compliance .05)"
+
+
+def supplier_scorecard(supplier: dict, price_ratio: float = 1.0, offer_count: int = 0,
+                       order_count: int = 0) -> dict:
+    """Composite supplier score with explicit evidence, uncertainty and methodology version."""
+    lead = float(supplier.get("lead_time_days") or 3)
+    certs = supplier.get("certifications") or []
+    if isinstance(certs, str):
+        certs = jloads(certs, [])
+    comp = {
+        "quality": max(0.0, min(1.0, float(supplier.get("quality_score") or 0.8))),
+        "delivery": max(0.0, min(1.0, float(supplier.get("on_time_rate") or 0.85))),
+        "price": max(0.0, min(1.0, float(price_ratio or 1.0))),
+        "risk": max(0.0, min(1.0, 1.0 - float(supplier.get("risk_score") or 0.2))),
+        "sustainability": max(0.0, min(1.0, float(supplier.get("sustainability") or 0.5))),
+        "responsiveness": max(0.0, min(1.0, 1.0 - min(lead, 14.0) / 14.0)),
+        "compliance": max(0.0, min(1.0, len(certs) / 3.0)),
+    }
+    score = round(sum(SCORECARD_WEIGHTS[k] * comp[k] for k in SCORECARD_WEIGHTS), 4)
+    grade = "A" if score >= 0.85 else "B" if score >= 0.72 else "C" if score >= 0.58 else "D"
+    evidence = [
+        {"metric": "quality", "value": comp["quality"], "source": "supplier quality score (platform record)", "verified": False},
+        {"metric": "delivery", "value": comp["delivery"], "source": "historical on-time rate (platform record)", "verified": False},
+        {"metric": "price", "value": comp["price"], "source": "catalogue offers vs category median", "verified": True, "offers": offer_count},
+        {"metric": "risk", "value": comp["risk"], "source": "1 - supplier risk score", "verified": False},
+        {"metric": "sustainability", "value": comp["sustainability"], "source": "supplier sustainability score", "verified": False},
+        {"metric": "responsiveness", "value": comp["responsiveness"], "source": f"lead time {lead:g} days", "verified": True},
+        {"metric": "compliance", "value": comp["compliance"], "source": f"{len(certs)} certification(s) on file — self-declared, not externally audited", "verified": False},
+        {"metric": "orders", "value": order_count, "source": "purchase orders fulfilled on platform", "verified": True},
+    ]
+    return {"score": score, "grade": grade, "components": {k: round(v, 4) for k, v in comp.items()},
+            "weights": SCORECARD_WEIGHTS, "evidence": evidence, "methodology": SCORECARD_METHODOLOGY,
+            "uncertainty": "Supplier-declared quality, delivery, risk and sustainability values are not independently audited; treat as indicative."}
 
 
 # --------------------------------------------------------------------------- #

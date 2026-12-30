@@ -7,7 +7,7 @@ A full-stack, dependency-free supply-chain system for **all commerce types** —
 - **Public report:** [`docs/PUBLIC_REPORT.md`](docs/PUBLIC_REPORT.md) · standalone HTML in `dist/ascm-public-report.html`.
 - **Offline interactive panel:** `dist/ascm-panel.html` (single file, no server needed).
 
-**Version 1.5.0** · 179 Python tests + 109 in-app JS checks · zero dependencies
+**Version 1.6.0** · 196 Python tests + 112 in-app JS checks · zero dependencies
 
 ## Quick start
 
@@ -23,10 +23,10 @@ Open `frontend/index.html` directly (or `dist/ascm-panel.html`) to use the offli
 
 ```bash
 cd backend
-python3 -m unittest discover -s tests -v      # 179 tests
+python3 -m unittest discover -s tests -v      # 196 tests
 ```
 
-Coverage: spec matching, landed cost, scoring, policy decisions, inventory economics, routing, protocol selection, service workflows (analysis, RFQ, auction, award, approvals, receipts, replenishment, twin, robotics), all-commerce fulfilment (channels, marketplaces, cold chain, digital, labour, transport, sales orders), and the live HTTP server. Plus 109 in-app JS checks in the ASCM app self-test.
+Coverage: spec matching, landed cost, scoring, policy decisions, inventory economics, routing, protocol selection, service workflows (analysis, RFQ, auction, award, approvals, receipts, replenishment, twin, robotics), all-commerce fulfilment (channels, marketplaces, cold chain, digital, labour, transport, sales orders), and the live HTTP server. Plus 112 in-app JS checks in the ASCM app self-test.
 
 ## Project layout
 
@@ -34,12 +34,12 @@ Coverage: spec matching, landed cost, scoring, policy decisions, inventory econo
 backend/
   run.py                    entry point (python3 backend/run.py --port 8787 --reset)
   ascm/
-    db.py                   schema (33 tables) + connection helpers
+    db.py                   schema (40 tables) + connection helpers
     seed.py                 realistic UK construction dataset
     geo.py                  haversine distance
     engines.py              pure decision engines (no I/O)
     service.py              orchestration, workflows, events, audit, digital twin
-    api.py                  stdlib HTTP API (67 endpoints) + static file server
+    api.py                  stdlib HTTP API (85 endpoints) + static file server
     commerce.py             all-commerce mixin: channels, marketplaces, fulfilment, sales orders, workers
     errors.py               shared ServiceError
     seed_commerce.py        commerce seed: channels, marketplace offers, workers, delivery services, sales orders
@@ -82,6 +82,7 @@ dist/                       generated single-file panel + standalone report
 | **All-commerce** | 12 sales channels (local shop/POS, online store, Amazon FBA/seller-fulfilled, eBay, Etsy, wholesale, trade counter, phone, food app), 13 marketplace listings, stock vs supplier vs dropship vs marketplace vs digital vs labour vs transport fulfilment options, CPU-scored and compared with channel fees and true margin |
 | **Labour & services** | Vetted worker pool (skills, CSCS/JIB/Driving/Food Hygiene cards, day rates, ratings); book/release; skill + certification matching; booked workers excluded from quotes |
 | **Market intelligence** | 30/90-day price movement, forecast, volatility and liquidity per product, turned into one of six buying recommendations — Buy now, Wait, Lock price, Buy bulk, Use alternative, Source locally — with reasons and a 30-day index chart, embedded in every fulfilment quote |
+| **Hardening (v1.6.0)** | Policy-driven return grounds (statutory → quarantine, approval gate, prior-refund cap, no inventory-cost fallback), quarantine resolution (restock/repair/refurbish/resale/donate/recycle/dispose), internal-vs-published listings flag, supplier onboarding & evidence-bearing scorecards, price history + alert scanning, ecosystem federation registry & honest adapter contracts |
 | **Returns & recommerce** | Condition-based refunds (new 100% restock / opened 90% resell / damaged 50% recycle-or-donate), surplus stock above maximum scored across resell · reuse · donate · recycle with recovery, CO₂ and landfill estimates, recommerce listings |
 | **Framework contracts** | Locked prices and committed volumes with suppliers; active contracts appear as a fulfilment option and advice becomes Use contract; call-offs raise POs at the contract rate and draw down the commitment |
 | **Rental & subscriptions** | Plant/tool hire with refundable deposits, computed return dates, late fees and damage handling; recurring deliveries (weekly/fortnightly/monthly) with deliver-next, pause, resume and cancel |
@@ -109,6 +110,12 @@ GET  /api/channels                      GET  /api/marketplace-offers    GET  /ap
 GET  /api/labour-bookings               GET  /api/delivery-services     GET  /api/commerce/summary
 GET  /api/fulfilment/options            GET  /api/sales-orders          GET  /api/sales-orders/{id}
 GET  /api/market/signals                GET  /api/market/advice
+POST /api/returns/{id}/approve|reject   GET  /api/quarantine       POST /api/quarantine/{id}/resolve
+GET  /api/suppliers/scorecards          GET  /api/suppliers/{id}/scorecard   POST /api/suppliers/onboard
+GET  /api/supplier-applications         POST /api/supplier-applications/{id}/decide
+GET  /api/price-alerts                  POST /api/price-alerts/scan        POST /api/price-alerts/{id}/ack
+GET  /api/price-history                 GET  /api/integration/systems      GET  /api/integration/contracts
+POST /api/integration/systems/{code}/ping   POST /api/integration/invoke   GET  /api/integration/outbox
 GET  /api/returns                       POST /api/returns
 GET  /api/recommerce                    GET  /api/surplus
 POST /api/surplus/{id}/act
@@ -139,7 +146,7 @@ make docker        # build the container image
 docker run -p 8787:8787 jayprophit/ai-supply-chain   # live API + app on :8787
 ```
 
-GitHub Actions (`.github/workflows/ci.yml`) runs the 179-test suite on every push and pull request.
+GitHub Actions (`.github/workflows/ci.yml`) runs the 196-test suite on every push and pull request.
 
 ## Notes
 
