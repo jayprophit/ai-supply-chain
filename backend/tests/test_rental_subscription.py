@@ -79,8 +79,9 @@ class RentalCatalogueTests(RentalSubscriptionBase):
         self.assertEqual(milk["recommended"]["provider"], "FreshFarm Foods")
 
     def test_advice_for_rental_and_subscription(self):
-        self.assertEqual(self.s.price_advice(2022, 3)["advice"], "LOCK_PRICE")   # hire rates rising
-        self.assertEqual(self.s.price_advice(2027, 1)["advice"], "LOCK_PRICE")   # coffee rising
+        self.assertEqual(self.s.price_advice(2022, 3)["advice"], "USE_CONTRACT")   # plant hire rate card
+        self.assertEqual(self.s.price_advice(2022, 50)["advice"], "LOCK_PRICE")    # above remaining 42 -> market
+        self.assertEqual(self.s.price_advice(2027, 1)["advice"], "LOCK_PRICE")     # coffee rising
         self.assertEqual(self.s.price_advice(2025, 2)["advice"], "BUY_NOW")
 
 
@@ -89,9 +90,9 @@ class RentalFlowTests(RentalSubscriptionBase):
         self.s.update_policy("auto_approve_limit", "5000")
         so = self.s.create_sales_order({"channel_id": 11, "customer_name": "Tester Hire",
                                         "items": [{"product_id": 2022, "qty": 2}]})
-        self.assertEqual(so["items"][0]["preview"]["source"], "rental")
+        self.assertIn(so["items"][0]["preview"]["source"], ("rental", "contract"))
         before = len(self.s.list_rental_agreements())
-        res = self.s.fulfil_sales_order(so["id"])
+        res = self.s.fulfil_sales_order(so["id"], {"choices": {str(so["items"][0]["id"]): "rental"}})
         self.assertTrue(res["ok"])
         self.assertEqual(res["status"], "fulfilled")
         item = res["items"][0]
@@ -117,7 +118,7 @@ class RentalFlowTests(RentalSubscriptionBase):
     def test_rental_above_limit_needs_approval(self):
         so = self.s.create_sales_order({"channel_id": 11, "customer_name": "Approval Hire",
                                         "items": [{"product_id": 2022, "qty": 2}]})
-        res = self.s.fulfil_sales_order(so["id"])
+        res = self.s.fulfil_sales_order(so["id"], {"choices": {str(so["items"][0]["id"]): "rental"}})
         self.assertTrue(res["ok"])
         self.assertEqual(res["status"], "in_progress")
         item = res["items"][0]

@@ -2,6 +2,30 @@
 
 All notable changes to **AI Supply Chain** (the AI Supply Chain Management System).
 
+## [1.4.0] — 2026-12-30 · Framework contracts & call-off pricing
+
+### Added
+- **Framework contracts** (`contracts` table — 31 tables total): locked unit price, committed quantity, called-off
+  quantity, start/end dates, delivery-included flag and notes; effective status derives active / exhausted / expired.
+  Three seeded contracts: SteelCore I-beam (120 t @ £842.80, 110 t called off), FreshFarm coffee (240 bags @ £13.80),
+  PlantHire excavator rate card (60 days @ £142.00).
+- **Call-off engine**: `POST /api/contracts/{id}/calloff` raises a purchase order at the contract rate, evaluates the
+  policy engine (auto-approve vs approval queue), schedules a shipment when approved, draws down the commitment,
+  marks the contract exhausted at zero and emits `ContractSigned` / `ContractCalledOff` events.
+- **Contract option in fulfilment quotes**: active contracts with enough remaining volume appear as a `contract`
+  source (badges: Contract · Price locked) and compete on the same score; sales-order fulfilment can call off
+  against the contract and draw it down automatically.
+- **Advice rule**: `USE_CONTRACT` (“Use contract”) takes priority in market intelligence whenever an active contract
+  covers the requested quantity; falls back to Buy bulk / Lock price / Wait etc. when the volume is short.
+- **Contracts workspace** (13 workspaces): KPI strip (active, remaining commitment, called off, expiring ≤ 30 days),
+  contract cards with usage bar, remaining value, expiry countdown, notes; New contract form and Call-off sheet.
+- APIs: `GET /api/contracts`, `POST /api/contracts`, `POST /api/contracts/{id}/calloff` (62 endpoints total).
+- Tests: `backend/tests/test_contracts.py` (15 new tests — 167 total) and 12 new in-app JS checks (100 total).
+
+### Changed
+- Version 1.4.0 across backend, report, docs and landing; counts updated (31 tables, 62 endpoints, 13 workspaces).
+- Demo/frontend: rental & subscription products bypass the fleet-count stock rule in the in-browser engine too.
+
 ## [1.3.0] — 2026-12-30 · Rental & subscription commerce
 
 ### Added

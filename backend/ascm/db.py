@@ -158,6 +158,7 @@ CREATE TABLE IF NOT EXISTS orders (
     created_at TEXT,
     eta TEXT,
     received_at TEXT,
+    contract_id INTEGER,
     notes TEXT
 );
 
@@ -456,6 +457,23 @@ CREATE TABLE IF NOT EXISTS rental_agreements (
     late_fee REAL DEFAULT 0,
     created_at TEXT,
     returned_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS contracts (
+    id INTEGER PRIMARY KEY,
+    code TEXT UNIQUE,
+    title TEXT,
+    supplier_id INTEGER REFERENCES suppliers(id),
+    product_id INTEGER REFERENCES products(id),
+    unit_price REAL NOT NULL,
+    committed_qty REAL NOT NULL,
+    called_off_qty REAL DEFAULT 0,
+    start_date TEXT,
+    end_date TEXT,
+    status TEXT DEFAULT 'active',
+    delivery_included INTEGER DEFAULT 1,
+    notes TEXT,
+    created_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS subscriptions (

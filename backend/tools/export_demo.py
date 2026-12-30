@@ -19,7 +19,7 @@ TABLES = [
     "orders", "shipments", "rfqs", "bids", "robots", "robot_tasks", "devices", "protocols",
     "policies", "approvals", "events", "audit_log", "ip_registry",
     "channels", "marketplace_offers", "workers", "delivery_services", "labour_bookings",
-    "sales_orders", "sales_order_items", "market_signals", "rental_agreements", "subscriptions",
+    "sales_orders", "sales_order_items", "market_signals", "rental_agreements", "subscriptions", "contracts",
 ]
 
 

@@ -373,6 +373,24 @@ MARKET_SIGNALS = [
 ]
 
 
+def _contract(cid, code, title, supplier_id, product_id, unit_price, committed, called_off, start_offset, end_offset,
+              delivery_included, notes):
+    return dict(id=cid, code=code, title=title, supplier_id=supplier_id, product_id=product_id,
+                unit_price=unit_price, committed_qty=committed, called_off_qty=called_off,
+                start_date=_day(start_offset), end_date=_day(end_offset), status="active",
+                delivery_included=delivery_included, notes=notes, created_at=_stamp(24 * 30))
+
+
+CONTRACTS = [
+    _contract(1, "CT-{year}-0001", "Structural steel framework 2027", 3, 1001, 842.80, 120, 110, -60, 90, 1,
+              "2% below list for 120 t committed volume; delivery included to Greater Manchester sites."),
+    _contract(2, "CT-{year}-0002", "Arabica coffee supply agreement", 12, 2006, 13.80, 240, 60, -20, 60, 1,
+              "Fixed bag price for 240 bags over the year; next-day delivery included."),
+    _contract(3, "CT-{year}-0003", "Plant hire rate card 2027", 16, 2022, 142.00, 60, 18, -10, 120, 1,
+              "Discounted day rate for 60 committed hire days, delivery and collection included."),
+]
+
+
 def seed_commerce(conn):
     for row in COMMERCE_SUPPLIERS:
         insert(conn, "suppliers", row)
@@ -390,6 +408,10 @@ def seed_commerce(conn):
         insert(conn, "workers", row)
     for row in DELIVERY_SERVICES:
         insert(conn, "delivery_services", row)
+    for c in CONTRACTS:
+        yc = dict(c)
+        yc["code"] = yc["code"].format(year=engines.now_dt().year)
+        insert(conn, "contracts", yc)
     for pid, c30, c90, f30, vol, conf, liq, note in MARKET_SIGNALS:
         insert(conn, "market_signals", dict(product_id=pid, price_index=round(100 * (1 + c30 / 100.0), 2),
                                             change_30d=c30, change_90d=c90, forecast_30d=f30, volatility=vol,
@@ -464,6 +486,12 @@ def seed_commerce(conn):
          f"{ra_code} active — Mini Excavator 1.5t on hire at £185.00/day, due back {_day(2)} (refundable deposit £300).", 6),
         ("SubscriptionCreated", "subscription", sub_id, "info",
          f"{sub_code} active — Coffee Subscription for H. Bennett, monthly, next delivery {_day(12)}.", 24 * 20),
+        ("ContractSigned", "contract", 1, "success",
+         f"CT-{year}-0001 signed with SteelCore Fabrication — 120 t of I-beam locked at £842.80/t until {_day(90)} (110 t called off).", 24 * 14),
+        ("ContractSigned", "contract", 2, "success",
+         f"CT-{year}-0002 signed with FreshFarm Foods — 240 bags of coffee locked at £13.80 until {_day(60)}.", 24 * 20),
+        ("ContractSigned", "contract", 3, "success",
+         f"CT-{year}-0003 signed with PlantHire Direct — 60 hire days at £142.00/day until {_day(120)}.", 24 * 10),
     ]:
         insert(conn, "events", dict(type=etype, aggregate_type=agg, aggregate_id=agg_id, severity=sev,
                                     message=msg, payload="{}", created_at=_stamp(hours)))

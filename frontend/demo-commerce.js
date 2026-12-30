@@ -107,7 +107,8 @@
       sales_orders: { total: so.length, open: so.filter((o) => ["sourcing", "in_progress"].includes(o.status)).length },
       bookings: this.t("labour_bookings").length,
       rental_agreements: { total: this.t("rental_agreements").length, active: this.t("rental_agreements").filter((r) => r.status === "active").length },
-      subscriptions: { total: this.t("subscriptions").length, active: this.t("subscriptions").filter((s) => s.status === "active").length }
+      subscriptions: { total: this.t("subscriptions").length, active: this.t("subscriptions").filter((s) => s.status === "active").length },
+      contracts: { total: this.t("contracts").length, active: this.t("contracts").filter((c) => c.status === "active" && String(c.end_date) >= new Date().toISOString().slice(0, 10)).length }
     };
   };
 
@@ -159,6 +160,22 @@
 
     const cands = this.candidateSet(product, qty, requiredBy || null, lat, lon, 0, false, null);
     const supC = cands.filter((c) => c.source === "supplier").slice().sort((a, b) => (a.excluded_reason ? 1 : 0) - (b.excluded_reason ? 1 : 0) || a.landed.total - b.landed.total);
+    const contract = this._contractFor(product.id, qty);
+    if (contract) {
+      const csup = this.supplierRow(contract.supplier_id) || {};
+      const coff = this._contractOffer(contract, product);
+      const clanded = U.landedCost(coff, csup, qty, null);
+      add({
+        id: "contract-" + contract.id, source: "contract", title: "Call off from " + contract.code,
+        provider: contract.supplier_name || csup.name || "Supplier",
+        subtitle: "Framework price £" + U.num(contract.unit_price).toFixed(2) + "/" + product.unit + " locked · " + U.num(contract.remaining) + " " + product.unit + " remaining · ends " + contract.end_date,
+        unit_price: U.rnd(clanded.landed_unit, 2), goods_cost: clanded.goods, delivery_cost: clanded.delivery,
+        fees: U.rnd(clanded.total - clanded.goods - clanded.delivery, 2), total_cost: clanded.total, eta_days: clanded.eta_days,
+        eligible: true, excluded_reason: null, rating: U.num(csup.rating, 4.4), risk: U.rnd(U.num(csup.risk_score, 0.1) * 0.75, 2),
+        sustainability: U.num(csup.sustainability, 0.5), co2_kg: 0.66, badges: ["Contract", "Price locked"],
+        detail: { contract_id: contract.id, code: contract.code, supplier_id: contract.supplier_id, unit_price: U.num(contract.unit_price), remaining: contract.remaining, end_date: contract.end_date, landed: clanded, eta_days: clanded.eta_days }
+      });
+    }
     const rentalSpec = ct === "rental" ? (U.jl(product.spec, {}) || {}) : {};
     const subSpec = ct === "subscription" ? (U.jl(product.spec, {}) || {}) : {};
     const addDaysFrom = (iso, n) => { const d = new Date(iso + "T00:00:00Z"); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
@@ -349,6 +366,33 @@
         status = "scheduled"; ref = ship.tracking_no; etaDate = ship.eta;
       }
       cost = U.rnd(U.num(opt.total_cost));
+    } else if (source === "contract") {
+      const crow = this.t("contracts").find((c) => Number(c.id) === Number(detail.contract_id));
+      if (!crow) return { item_id: it.id, ok: false, message: "Contract not found", cost: 0, status: "sourcing" };
+      const s0 = this.supplierRow(crow.supplier_id) || {}, p0 = this.product(crow.product_id) || {};
+      const contract = this._contractView(Object.assign({}, crow, { supplier_name: s0.name, product_name: p0.name, unit: p0.unit }));
+      if (contract.effective_status !== "active") return { item_id: it.id, ok: false, message: "Contract is " + contract.effective_status, cost: 0, status: "sourcing" };
+      if (qty > contract.remaining + 1e-9) return { item_id: it.id, ok: false, message: "Only " + contract.remaining + " remaining on " + crow.code, cost: 0, status: "sourcing" };
+      const sup = this.supplierRow(crow.supplier_id), offer = this._contractOffer(contract, product);
+      const landed = U.landedCost(offer, sup, qty, null), total = U.rnd(landed.total, 2);
+      const breakdown = Object.assign({}, landed, { total, source: "contract", contract: crow.code });
+      const pol = U.evaluatePolicy(total, sup, "EXACT", this.policyMap(), this.todaySpend());
+      if (pol.decision === "BLOCKED") return { item_id: it.id, ok: false, message: "Blocked by policy: " + pol.reasons.join("; "), cost: 0, status: "sourcing" };
+      const po = this.nextPo(), ste = pol.decision === "AUTO_APPROVED" ? "approved" : "pending_approval", etaIso = addDaysStr(2);
+      const orderId = this.nextId("orders");
+      this.t("orders").push({ id: orderId, po_number: po, rfq_id: null, bid_id: null, requirement_id: null, project_id: null, supplier_id: crow.supplier_id, product_id: product.id, qty, unit_price: crow.unit_price, landed_cost: total, landed_breakdown: JSON.stringify(breakdown), match_level: "EXACT", status: ste, approval_required: ste === "pending_approval" ? 1 : 0, approved_by: ste === "approved" ? "policy: auto-approved" : null, created_at: now, eta: etaIso, received_at: null, contract_id: crow.id, notes: "Call-off against " + crow.code + " from " + so.code + " — " + qty + " " + product.unit + " at locked £" + U.num(crow.unit_price).toFixed(2) + "." });
+      const newCalled = U.rnd(U.num(crow.called_off_qty) + qty, 2), newStatus = newCalled >= U.num(crow.committed_qty) - 1e-9 ? "exhausted" : "active";
+      crow.called_off_qty = newCalled; crow.status = newStatus;
+      if (ste === "approved") {
+        const mode = qty >= 8 ? "Pallet freight" : "Van";
+        const ship = this._createSalesShipment(so, product, opt, mode, sup.city, String(sup.name).split(" ")[0] + " Fleet", 2, false, etaIso, qty);
+        status = "ordered"; ref = crow.code + " · " + po + " · " + ship.tracking_no;
+      } else {
+        this.t("approvals").push({ id: this.nextId("approvals"), order_id: orderId, reason: pol.reasons.join("; "), status: "pending", requested_by: "Contract agent", decided_by: null, decided_at: null, notes: null, created_at: now });
+        status = "awaiting_approval"; ref = crow.code + " · " + po;
+      }
+      etaDate = etaIso; cost = total;
+      this.event("ContractCalledOff", "contract", crow.id, crow.code + " called off for " + so.code + " — " + qty + " " + product.unit + " at £" + U.num(crow.unit_price).toFixed(2) + " (" + newCalled + "/" + U.num(crow.committed_qty) + " used).", ste === "approved" ? "success" : "warning");
     } else if (source === "rental" || source === "subscription") {
       const sup = this.supplierRow(detail.supplier_id);
       const offer = this.t("offers").find((o) => Number(o.id) === Number(detail.offer_id));
@@ -503,11 +547,103 @@
     return out;
   };
 
+  /* ---------------- framework contracts ---------------- */
+  proto._contractView = function (c) {
+    const row = Object.assign({}, c);
+    const today = new Date().toISOString().slice(0, 10);
+    const committed = U.num(row.committed_qty), called = U.num(row.called_off_qty);
+    const remaining = U.rnd(Math.max(0, committed - called), 2);
+    let status = row.status || "active";
+    if (status === "active" && row.end_date && String(row.end_date) < today) status = "expired";
+    if (status === "active" && remaining <= 1e-9) status = "exhausted";
+    const due = U.parseDate(row.end_date);
+    row.remaining = remaining; row.effective_status = status;
+    row.used_pct = committed ? U.rnd(Math.min(1, called / committed), 3) : 0;
+    row.days_left = due ? Math.round((due - U.todayUTC()) / 86400000) : null;
+    row.called_off_value = U.rnd(called * U.num(row.unit_price), 2);
+    row.remaining_value = U.rnd(remaining * U.num(row.unit_price), 2);
+    return row;
+  };
+  proto.listContracts = function () {
+    const rank = { active: 0 };
+    return this.t("contracts").map((c) => {
+      const s = this.supplierRow(c.supplier_id) || {}, p = this.product(c.product_id) || {};
+      return this._contractView(Object.assign({}, c, { supplier_name: s.name, product_name: p.name, unit: p.unit, category: p.category, commerce_type: p.commerce_type }));
+    }).sort((a, b) => ((rank[a.effective_status] !== undefined ? rank[a.effective_status] : 1) - (rank[b.effective_status] !== undefined ? rank[b.effective_status] : 1)) || String(a.end_date).localeCompare(String(b.end_date)));
+  };
+  proto._contractFor = function (productId, qty) {
+    const today = new Date().toISOString().slice(0, 10);
+    const rows = this.t("contracts").filter((c) => Number(c.product_id) === Number(productId) && c.status === "active" && String(c.end_date) >= today && (U.num(c.committed_qty) - U.num(c.called_off_qty)) >= qty).sort((a, b) => U.num(a.unit_price) - U.num(b.unit_price) || String(a.end_date).localeCompare(String(b.end_date)));
+    if (!rows.length) return null;
+    const s = this.supplierRow(rows[0].supplier_id) || {};
+    const p = this.product(rows[0].product_id) || {};
+    return this._contractView(Object.assign({}, rows[0], { supplier_name: s.name, product_name: p.name, unit: p.unit }));
+  };
+  proto._contractOffer = function (contract, product) {
+    const sup = this.supplierRow(contract.supplier_id) || {};
+    return { id: null, supplier_id: contract.supplier_id, product_id: product.id, unit_price: U.num(contract.unit_price), stock_qty: 1e9, min_order_qty: 1, lead_time_days: 2, delivery_cost: contract.delivery_included ? 0 : 35, delivery_days: 0, tax_rate: 0.2, duty_rate: 0, insurance_rate: 0.004, handling_fee: 0, discount_pct: 0, discount_min_qty: 0, quality_score: U.num(sup.quality_score, 0.9), delivery_available: 1, valid_until: null, cold_chain: product.cold_chain ? 1 : 0 };
+  };
+  proto.createContract = function (body) {
+    body = body || {};
+    const supplierId = Number(body.supplier_id), productId = Number(body.product_id);
+    const unitPrice = Number(body.unit_price), committed = Number(body.committed_qty);
+    if (!Number.isFinite(supplierId) || !Number.isFinite(productId) || !Number.isFinite(unitPrice) || !Number.isFinite(committed)) throw new Error("supplier_id, product_id, unit_price and committed_qty are required");
+    if (unitPrice <= 0 || committed <= 0) throw new Error("unit_price and committed_qty must be greater than zero");
+    const sup = this.supplierRow(supplierId), product = this.product(productId);
+    if (!sup) throw new Error("Unknown supplier");
+    if (!product) throw new Error("Unknown product");
+    const start = body.start_date || new Date().toISOString().slice(0, 10);
+    const end = body.end_date || addDaysStr(90);
+    const sd = U.parseDate(start), ed = U.parseDate(end);
+    if (!sd || !ed || ed <= sd) throw new Error("end_date must be after start_date");
+    const nextId = this.nextId("contracts");
+    const code = "CT-" + new Date().getFullYear() + "-" + String(nextId).padStart(4, "0");
+    this.t("contracts").push({ id: nextId, code, title: String(body.title || (product.name + " supply agreement")).trim(), supplier_id: supplierId, product_id: productId, unit_price: U.rnd(unitPrice, 2), committed_qty: committed, called_off_qty: 0, start_date: start.slice(0, 10), end_date: end.slice(0, 10), status: "active", delivery_included: body.delivery_included === undefined ? 1 : (body.delivery_included ? 1 : 0), notes: String(body.notes || "").trim() || null, created_at: U.nowISO() });
+    this.event("ContractSigned", "contract", nextId, code + " signed with " + sup.name + " — " + committed + " " + product.unit + " of " + product.name + " at £" + unitPrice.toFixed(2) + " until " + end.slice(0, 10) + ".", "success");
+    this.audit("procurement", "contract.create", "contract", nextId, code);
+    return this.listContracts().find((x) => x.id === nextId);
+  };
+  proto.calloffContract = function (id, body) {
+    body = body || {};
+    const row = this.t("contracts").find((c) => Number(c.id) === Number(id));
+    if (!row) throw new Error("Unknown contract");
+    const s0 = this.supplierRow(row.supplier_id) || {}, p0 = this.product(row.product_id) || {};
+    const contract = this._contractView(Object.assign({}, row, { supplier_name: s0.name, product_name: p0.name, unit: p0.unit }));
+    if (contract.effective_status !== "active") {
+      const msg = { expired: "Contract has expired", exhausted: "Contract volume is exhausted — fully called off", cancelled: "Contract is cancelled" }[contract.effective_status] || "Contract is not active";
+      return { ok: false, message: msg };
+    }
+    const qty = Number(body.qty);
+    if (!Number.isFinite(qty)) throw new Error("qty must be numeric");
+    if (!(qty > 0)) throw new Error("qty must be greater than zero");
+    if (qty > contract.remaining + 1e-9) return { ok: false, message: "Only " + contract.remaining + " remaining on " + row.code };
+    const product = this.product(row.product_id), sup = this.supplierRow(row.supplier_id);
+    const offer = this._contractOffer(contract, product);
+    const landed = U.landedCost(offer, sup, qty, null), total = U.rnd(landed.total, 2);
+    const pol = U.evaluatePolicy(total, sup, "EXACT", this.policyMap(), this.todaySpend());
+    if (pol.decision === "BLOCKED") return { ok: false, message: "Blocked by policy: " + pol.reasons.join("; "), policy: pol };
+    const po = this.nextPo(), ste = pol.decision === "AUTO_APPROVED" ? "approved" : "pending_approval", eta = addDaysStr(2), now = U.nowISO();
+    const orderId = this.nextId("orders");
+    this.t("orders").push({ id: orderId, po_number: po, rfq_id: null, bid_id: null, requirement_id: null, project_id: null, supplier_id: row.supplier_id, product_id: row.product_id, qty, unit_price: row.unit_price, landed_cost: total, landed_breakdown: JSON.stringify(landed), match_level: "EXACT", status: ste, approval_required: ste === "pending_approval" ? 1 : 0, approved_by: ste === "approved" ? "policy: auto-approved" : null, created_at: now, eta, received_at: null, contract_id: row.id, notes: "Call-off against " + row.code + " — " + qty + " " + product.unit + " at locked £" + U.num(row.unit_price).toFixed(2) + "." });
+    const newCalled = U.rnd(U.num(row.called_off_qty) + qty, 2), newStatus = newCalled >= U.num(row.committed_qty) - 1e-9 ? "exhausted" : "active";
+    row.called_off_qty = newCalled; row.status = newStatus;
+    if (ste === "approved") {
+      this.createShipment(this.getOrder(orderId), sup, null, landed);
+      this.event("ContractCalledOff", "contract", row.id, row.code + " called off — " + qty + " " + product.unit + " at £" + U.num(row.unit_price).toFixed(2) + " (" + po + " approved, " + newCalled + "/" + U.num(row.committed_qty) + " used).", "success");
+    } else {
+      this.t("approvals").push({ id: this.nextId("approvals"), order_id: orderId, reason: pol.reasons.join("; "), status: "pending", requested_by: "Contract agent", decided_by: null, decided_at: null, notes: null, created_at: now });
+      this.event("ContractCalledOff", "contract", row.id, row.code + " called off — " + qty + " " + product.unit + " at £" + U.num(row.unit_price).toFixed(2) + " (" + po + " awaiting approval, " + newCalled + "/" + U.num(row.committed_qty) + " used).", "warning");
+    }
+    this.audit("procurement", "contract.calloff", "contract", row.id, qty + " → " + po);
+    return { ok: true, order: this.getOrder(orderId), policy: pol, contract: this.listContracts().find((x) => x.id === row.id) };
+  };
+
   /* ---------------- market price intelligence ---------------- */
   const ADVICE_META = {
     BUY_NOW: { label: "Buy now", tone: "ok" }, WAIT: { label: "Wait", tone: "info" },
     LOCK_PRICE: { label: "Lock price", tone: "violet" }, BUY_BULK: { label: "Buy bulk", tone: "warn" },
-    USE_ALTERNATIVE: { label: "Use alternative", tone: "warn" }, SOURCE_LOCALLY: { label: "Source locally", tone: "ok" }
+    USE_ALTERNATIVE: { label: "Use alternative", tone: "warn" }, SOURCE_LOCALLY: { label: "Source locally", tone: "ok" },
+    USE_CONTRACT: { label: "Use contract", tone: "ok" }
   };
   proto._priceSeries = function (productId, changePct, points) {
     const n = Math.max(2, points || 30), chg = U.num(changePct) / 100, out = [];
@@ -571,7 +707,13 @@
     const vol = U.num(signal.volatility, 0.08), conf = U.num(signal.confidence, 0.7), liquidity = signal.liquidity || "medium";
     const name = product.name || "Item";
     const reasons = []; let advice;
-    if (daysAvail !== null && daysAvail !== undefined && daysAvail <= 2) {
+    const contractObj = this._contractFor(product.id, qty);
+    if (contractObj) {
+      advice = "USE_CONTRACT";
+      reasons.push("Framework contract " + contractObj.code + " locks " + name + " at £" + U.num(contractObj.unit_price).toFixed(2) + " with " + U.num(contractObj.remaining) + " units remaining.");
+      reasons.push("Calling off draws down committed volume and insulates the order from the " + change30.toFixed(1) + "% 30-day market move.");
+      reasons.push("Contract runs to " + contractObj.end_date + " — use it before the rate expires or the volume runs out.");
+    } else if (daysAvail !== null && daysAvail !== undefined && daysAvail <= 2) {
       advice = "BUY_NOW";
       reasons.push("You need it in " + Math.max(0, daysAvail) + " day(s) — there is no time to wait for a better price.");
       reasons.push("The market moved " + (change30 >= 0 ? "+" : "") + change30.toFixed(1) + "% over 30 days; securing supply now protects the schedule.");
@@ -622,7 +764,8 @@
       advice, label: meta.label, tone: meta.tone, headline: name + ": " + meta.label.toLowerCase(), reasons,
       change_30d: change30, change_90d: change90, forecast_30d: forecast, volatility: vol, confidence: conf, liquidity,
       series: this._priceSeries(Number(product.id) || 0, change30 || forecast), window_days: 30, qty, days_available: daysAvail,
-      bulk, alt, local, product_id: product.id, product_name: name, unit: product.unit,
+      bulk, alt, local, contract: contractObj ? { code: contractObj.code, unit_price: contractObj.unit_price, remaining: contractObj.remaining, end_date: contractObj.end_date, supplier: contractObj.supplier_name } : null,
+      product_id: product.id, product_name: name, unit: product.unit,
       commerce_type: product.commerce_type || "materials", signal_note: signal.note || null,
       price_index: U.num(signal.price_index, 100), generated_at: U.nowISO()
     };
@@ -748,6 +891,7 @@
     if (u[0] === "sales-orders" && u.length === 1) return { ok: true, data: this.listSalesOrders() };
     if (u[0] === "rental-agreements" && u.length === 1) return { ok: true, data: this.listRentalAgreements() };
     if (u[0] === "subscriptions" && u.length === 1) return { ok: true, data: this.listSubscriptions() };
+    if (u[0] === "contracts" && u.length === 1) return { ok: true, data: this.listContracts() };
     if (u[0] === "sales-orders" && u.length === 2) { const d = this.salesOrderDetail(Number(u[1])); if (!d) throw new Error("Sales order not found"); return { ok: true, data: d }; }
     return origGet.call(this, path, query);
   };
@@ -761,6 +905,8 @@
     if (u[0] === "rental-agreements" && u[2] === "return") return this.returnRental(Number(u[1]), b);
     if (u[0] === "subscriptions" && u[2] === "status") return this.subscriptionAction(Number(u[1]), b);
     if (u[0] === "subscriptions" && u[2] === "deliver") return this.deliverSubscription(Number(u[1]));
+    if (u[0] === "contracts" && u.length === 1) return this.createContract(b);
+    if (u[0] === "contracts" && u[2] === "calloff") return this.calloffContract(Number(u[1]), b);
     return origPost.call(this, path, body);
   };
 })();

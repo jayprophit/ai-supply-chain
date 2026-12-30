@@ -94,8 +94,8 @@ class PriceIntelligenceServiceTests(unittest.TestCase):
         self.assertEqual(self.s.price_advice(2001, 1)["advice"], "WAIT")
         self.assertEqual(self.s.price_advice(1009, 200)["advice"], "WAIT")
 
-    def test_coffee_and_copper_lock_price(self):
-        self.assertEqual(self.s.price_advice(2006, 3)["advice"], "LOCK_PRICE")
+    def test_coffee_contract_and_copper_lock_price(self):
+        self.assertEqual(self.s.price_advice(2006, 3)["advice"], "USE_CONTRACT")   # active coffee framework
         self.assertEqual(self.s.price_advice(1005, 10)["advice"], "LOCK_PRICE")
 
     def test_cement_suggests_compatible_alternative(self):

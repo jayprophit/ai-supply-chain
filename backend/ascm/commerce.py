@@ -253,7 +253,14 @@ class CommerceMixin:
                 if premium <= 0.04:
                     local = {"supplier": nb["supplier"]["name"], "distance_km": nb["distance_km"],
                              "premium_pct": round(max(0.0, premium), 3)}
-        out = engines.price_advice(product, signal, days_avail, qty, bulk=bulk, alt=alt, local=local)
+        contract = self._contract_for(product["id"], qty)
+        contract_arg = None
+        if contract:
+            contract_arg = {"code": contract["code"], "unit_price": float(contract["unit_price"]),
+                            "remaining": contract["remaining"], "end_date": contract["end_date"],
+                            "supplier": contract.get("supplier_name")}
+        out = engines.price_advice(product, signal, days_avail, qty, bulk=bulk, alt=alt, local=local,
+                                   contract=contract_arg)
         out["product_id"] = product["id"]
         out["product_name"] = product["name"]
         out["unit"] = product["unit"]
@@ -372,6 +379,148 @@ class CommerceMixin:
                 "order": q1(self.conn, "SELECT * FROM orders WHERE id=?", (order_id,)),
                 "shipment_id": ship_id, "next_delivery": nxt}
 
+    # ------------------------------------------------------------------ #
+    # Framework contracts & call-offs
+    # ------------------------------------------------------------------ #
+    def _contract_view(self, c):
+        row = dict(c)
+        today = engines.today_date()
+        end = engines.parse_date(row.get("end_date"))
+        committed = float(row.get("committed_qty") or 0)
+        called = float(row.get("called_off_qty") or 0)
+        remaining = round(max(0.0, committed - called), 2)
+        status = row.get("status") or "active"
+        if status == "active" and end and end < today:
+            status = "expired"
+        if status == "active" and remaining <= 1e-9:
+            status = "exhausted"
+        row["remaining"] = remaining
+        row["effective_status"] = status
+        row["used_pct"] = round(min(1.0, called / committed), 3) if committed else 0.0
+        row["days_left"] = (end - today).days if end else None
+        row["called_off_value"] = round(called * float(row.get("unit_price") or 0), 2)
+        row["remaining_value"] = round(remaining * float(row.get("unit_price") or 0), 2)
+        return row
+
+    def list_contracts(self):
+        rows = q(self.conn, """
+            SELECT c.*, s.name AS supplier_name, p.name AS product_name, p.unit, p.category, p.commerce_type
+            FROM contracts c LEFT JOIN suppliers s ON s.id = c.supplier_id
+            LEFT JOIN products p ON p.id = c.product_id
+            ORDER BY CASE c.status WHEN 'active' THEN 0 ELSE 1 END, c.end_date""")
+        return [self._contract_view(r) for r in rows]
+
+    def _contract_for(self, product_id, qty):
+        today_s = engines.today_date().isoformat()
+        row = q1(self.conn, """
+            SELECT c.*, s.name AS supplier_name FROM contracts c JOIN suppliers s ON s.id = c.supplier_id
+            WHERE c.product_id=? AND c.status='active' AND c.end_date>=?
+              AND (c.committed_qty - c.called_off_qty) >= ?
+            ORDER BY c.unit_price ASC, c.end_date LIMIT 1""", (product_id, today_s, qty))
+        return self._contract_view(row) if row else None
+
+    def _contract_offer(self, contract, product):
+        sup = q1(self.conn, "SELECT * FROM suppliers WHERE id=?", (contract["supplier_id"],)) or {}
+        return {
+            "id": None, "supplier_id": contract["supplier_id"], "product_id": product["id"],
+            "unit_price": float(contract["unit_price"]), "stock_qty": 1e9, "min_order_qty": 1,
+            "lead_time_days": 2, "delivery_cost": 0.0 if contract.get("delivery_included") else 35.0,
+            "delivery_days": 0, "tax_rate": 0.2, "duty_rate": 0.0, "insurance_rate": 0.004,
+            "handling_fee": 0.0, "discount_pct": 0.0, "discount_min_qty": 0,
+            "quality_score": float(sup.get("quality_score") or 0.9), "delivery_available": 1,
+            "valid_until": None, "cold_chain": 1 if product.get("cold_chain") else 0,
+        }
+
+    def create_contract(self, body):
+        try:
+            supplier_id = int(body.get("supplier_id"))
+            product_id = int(body.get("product_id"))
+            unit_price = float(body.get("unit_price"))
+            committed = float(body.get("committed_qty"))
+        except (TypeError, ValueError):
+            raise ServiceError("supplier_id, product_id, unit_price and committed_qty are required", 422)
+        if unit_price <= 0 or committed <= 0:
+            raise ServiceError("unit_price and committed_qty must be greater than zero", 422)
+        sup = q1(self.conn, "SELECT * FROM suppliers WHERE id=?", (supplier_id,))
+        product = self._product(product_id)
+        if not sup:
+            raise ServiceError("Unknown supplier", 404)
+        if not product:
+            raise ServiceError("Unknown product", 404)
+        start = body.get("start_date") or engines.today_date().isoformat()
+        end = body.get("end_date") or (engines.now_dt() + timedelta(days=90)).date().isoformat()
+        sd, ed = engines.parse_date(start), engines.parse_date(end)
+        if not sd or not ed or ed <= sd:
+            raise ServiceError("end_date must be after start_date", 422)
+        next_id = (q1(self.conn, "SELECT COALESCE(MAX(id), 0) AS m FROM contracts")["m"]) + 1
+        code = f"CT-{engines.now_dt().year}-{next_id:04d}"
+        cid = insert(self.conn, "contracts", dict(
+            code=code, title=(body.get("title") or f"{product['name']} supply agreement").strip(),
+            supplier_id=supplier_id, product_id=product_id, unit_price=round(unit_price, 2),
+            committed_qty=committed, called_off_qty=0.0, start_date=sd.isoformat(), end_date=ed.isoformat(),
+            status="active", delivery_included=1 if body.get("delivery_included", True) else 0,
+            notes=(body.get("notes") or "").strip() or None, created_at=engines.now_iso()))
+        self._event("ContractSigned", "contract", cid,
+                    f"{code} signed with {sup['name']} — {committed:g} {product['unit']} of {product['name']} at £{unit_price:,.2f} until {ed.isoformat()}.",
+                    "success")
+        self._audit("procurement", "contract.create", "contract", cid, code)
+        return next(x for x in self.list_contracts() if x["id"] == cid)
+
+    def calloff_contract(self, contract_id, body):
+        body = body or {}
+        row = q1(self.conn, "SELECT * FROM contracts WHERE id=?", (contract_id,))
+        if not row:
+            raise ServiceError("Unknown contract", 404)
+        contract = self._contract_view(row)
+        if contract["effective_status"] != "active":
+            msg = {"expired": "Contract has expired", "exhausted": "Contract volume is exhausted — fully called off",
+                   "cancelled": "Contract is cancelled"}.get(contract["effective_status"], "Contract is not active")
+            return {"ok": False, "message": msg}
+        try:
+            qty = float(body.get("qty") or 0)
+        except (TypeError, ValueError):
+            raise ServiceError("qty must be numeric", 422)
+        if qty <= 0:
+            raise ServiceError("qty must be greater than zero", 422)
+        if qty > contract["remaining"] + 1e-9:
+            return {"ok": False, "message": f"Only {contract['remaining']:g} remaining on {contract['code']}"}
+        product = self._product(row["product_id"])
+        sup = q1(self.conn, "SELECT * FROM suppliers WHERE id=?", (row["supplier_id"],))
+        offer = self._contract_offer(contract, product)
+        landed = engines.landed_cost(offer, sup, qty)
+        total = round(landed["total"], 2)
+        pol = engines.evaluate_policy(total, sup, "EXACT", self.policies(), today_spend=self._today_spend())
+        if pol["decision"] == "BLOCKED":
+            return {"ok": False, "message": "Blocked by policy: " + "; ".join(pol["reasons"]), "policy": pol}
+        po = self._next_po()
+        ste = "approved" if pol["decision"] == "AUTO_APPROVED" else "pending_approval"
+        eta = (engines.now_dt() + timedelta(days=2)).date().isoformat()
+        order_id = insert(self.conn, "orders", dict(
+            po_number=po, rfq_id=None, bid_id=None, requirement_id=None, project_id=None,
+            supplier_id=row["supplier_id"], product_id=row["product_id"], qty=qty, unit_price=row["unit_price"],
+            landed_cost=total, landed_breakdown=json.dumps(dict(landed)), match_level="EXACT", status=ste,
+            approval_required=1 if ste == "pending_approval" else 0,
+            approved_by="policy: auto-approved" if ste == "approved" else None, created_at=engines.now_iso(),
+            eta=eta, contract_id=row["id"],
+            notes=f"Call-off against {row['code']} — {qty:g} {product['unit']} at locked £{float(row['unit_price']):,.2f}."))
+        new_called = round(float(row["called_off_qty"] or 0) + qty, 2)
+        new_status = "exhausted" if new_called >= float(row["committed_qty"] or 0) - 1e-9 else "active"
+        execute(self.conn, "UPDATE contracts SET called_off_qty=?, status=? WHERE id=?",
+                (new_called, new_status, contract_id))
+        if ste == "approved":
+            self._create_shipment(self._order(order_id), dict(sup), None, landed)
+            self._event("ContractCalledOff", "contract", contract_id,
+                        f"{row['code']} called off — {qty:g} {product['unit']} at £{float(row['unit_price']):,.2f} ({po} approved, {new_called:g}/{float(row['committed_qty']):g} used).",
+                        "success")
+        else:
+            self._approval_row(order_id, "; ".join(pol["reasons"]), "Contract agent")
+            self._event("ContractCalledOff", "contract", contract_id,
+                        f"{row['code']} called off — {qty:g} {product['unit']} at £{float(row['unit_price']):,.2f} ({po} awaiting approval, {new_called:g}/{float(row['committed_qty']):g} used).",
+                        "warning")
+        self._audit("procurement", "contract.calloff", "contract", contract_id, f"{qty:g} → {po}")
+        out = next(x for x in self.list_contracts() if x["id"] == contract_id)
+        return {"ok": True, "order": self._order(order_id), "policy": pol, "contract": out}
+
     def commerce_summary(self):
         prod_rows = q(self.conn, "SELECT * FROM products")
         by_type: dict[str, int] = {}
@@ -400,6 +549,10 @@ class CommerceMixin:
             "subscriptions": {
                 "total": q1(self.conn, "SELECT COUNT(*) AS c FROM subscriptions")["c"],
                 "active": q1(self.conn, "SELECT COUNT(*) AS c FROM subscriptions WHERE status='active'")["c"],
+            },
+            "contracts": {
+                "total": q1(self.conn, "SELECT COUNT(*) AS c FROM contracts")["c"],
+                "active": q1(self.conn, "SELECT COUNT(*) AS c FROM contracts WHERE status='active' AND date(end_date) >= date('now')")["c"],
             },
         }
 
@@ -480,6 +633,29 @@ class CommerceMixin:
         cands = self._candidate_set(product, qty, required_by, lat, lon, 0.0, allow_substitutes=False)
         sup_c = sorted([c for c in cands if c.get("source") == "supplier"],
                        key=lambda c: (c.get("excluded_reason") is not None, c["landed"]["total"]))
+        contract = self._contract_for(product["id"], qty)
+        if contract:
+            csup = q1(self.conn, "SELECT * FROM suppliers WHERE id=?", (contract["supplier_id"],)) or {}
+            coff = self._contract_offer(contract, product)
+            clanded = engines.landed_cost(coff, csup, qty)
+            add({
+                "id": f"contract-{contract['id']}", "source": "contract",
+                "title": f"Call off from {contract['code']}",
+                "provider": contract.get("supplier_name") or csup.get("name", "Supplier"),
+                "subtitle": f"Framework price £{float(contract['unit_price']):,.2f}/{product['unit']} locked · {contract['remaining']:g} {product['unit']} remaining · ends {contract['end_date']}",
+                "unit_price": round(clanded["landed_unit"], 2), "goods_cost": clanded["goods"],
+                "delivery_cost": clanded["delivery"],
+                "fees": round(clanded["total"] - clanded["goods"] - clanded["delivery"], 2),
+                "total_cost": clanded["total"], "eta_days": clanded["eta_days"], "eligible": True,
+                "excluded_reason": None, "rating": float(csup.get("rating") or 4.4),
+                "risk": round(float(csup.get("risk_score") or 0.1) * 0.75, 2),
+                "sustainability": float(csup.get("sustainability") or 0.5), "co2_kg": 0.66,
+                "badges": ["Contract", "Price locked"],
+                "detail": {"contract_id": contract["id"], "code": contract["code"],
+                           "supplier_id": contract["supplier_id"], "unit_price": float(contract["unit_price"]),
+                           "remaining": contract["remaining"], "end_date": contract["end_date"],
+                           "landed": clanded, "eta_days": clanded["eta_days"]},
+            })
         rental_spec = engines.jloads(product.get("spec"), {}) if ct == "rental" else {}
         sub_spec = engines.jloads(product.get("spec"), {}) if ct == "subscription" else {}
         for c in sup_c[:3]:
@@ -813,6 +989,56 @@ class CommerceMixin:
                                                    f"{str(inv['warehouse']).split('—')[0].strip()} van", int(opt.get("eta_days") or 0), qty=qty)
                 status, ref, eta_date = "scheduled", ship["tracking_no"], ship["eta"]
             cost = round(float(opt.get("total_cost") or 0), 2)
+        elif source == "contract":
+            crow = q1(self.conn, """SELECT c.*, s.name AS supplier_name FROM contracts c
+                                    JOIN suppliers s ON s.id = c.supplier_id WHERE c.id=?""", (detail.get("contract_id"),))
+            if not crow:
+                return {"item_id": it["id"], "ok": False, "message": "Contract not found", "cost": 0.0, "status": "sourcing"}
+            contract = self._contract_view(crow)
+            if contract["effective_status"] != "active":
+                return {"item_id": it["id"], "ok": False, "message": f"Contract is {contract['effective_status']}", "cost": 0.0, "status": "sourcing"}
+            if qty > contract["remaining"] + 1e-9:
+                return {"item_id": it["id"], "ok": False, "message": f"Only {contract['remaining']:g} remaining on {crow['code']}", "cost": 0.0, "status": "sourcing"}
+            sup = q1(self.conn, "SELECT * FROM suppliers WHERE id=?", (crow["supplier_id"],))
+            offer = self._contract_offer(contract, product)
+            landed = engines.landed_cost(offer, sup, qty)
+            total = round(landed["total"], 2)
+            breakdown = dict(landed)
+            breakdown["total"] = total
+            breakdown["source"] = "contract"
+            breakdown["contract"] = crow["code"]
+            pol = engines.evaluate_policy(total, sup, "EXACT", self.policies(), today_spend=self._today_spend())
+            if pol["decision"] == "BLOCKED":
+                return {"item_id": it["id"], "ok": False, "message": "Blocked by policy: " + "; ".join(pol["reasons"]), "cost": 0.0, "status": "sourcing"}
+            po = self._next_po()
+            ste = "approved" if pol["decision"] == "AUTO_APPROVED" else "pending_approval"
+            eta_iso = (engines.now_dt() + timedelta(days=2)).date().isoformat()
+            order_id = insert(self.conn, "orders", dict(
+                po_number=po, rfq_id=None, bid_id=None, requirement_id=None, project_id=None,
+                supplier_id=crow["supplier_id"], product_id=product["id"], qty=qty,
+                unit_price=crow["unit_price"], landed_cost=total, landed_breakdown=json.dumps(breakdown),
+                match_level="EXACT", status=ste, approval_required=1 if ste == "pending_approval" else 0,
+                approved_by="policy: auto-approved" if ste == "approved" else None, created_at=now, eta=eta_iso,
+                contract_id=crow["id"],
+                notes=f"Call-off against {crow['code']} from {so['code']} — {qty:g} {product['unit']} at locked £{float(crow['unit_price']):,.2f}."))
+            new_called = round(float(crow["called_off_qty"] or 0) + qty, 2)
+            new_status = "exhausted" if new_called >= float(crow["committed_qty"] or 0) - 1e-9 else "active"
+            execute(self.conn, "UPDATE contracts SET called_off_qty=?, status=? WHERE id=?",
+                    (new_called, new_status, crow["id"]))
+            if ste == "approved":
+                ship = self._create_sales_shipment(so, product, opt, "Pallet freight" if qty >= 8 else "Van",
+                                                   sup["city"], f"{str(sup['name']).split()[0]} Fleet", 2, False, eta_iso, qty)
+                status = "ordered"
+                ref = f"{crow['code']} · {po} · {ship['tracking_no']}"
+            else:
+                self._approval_row(order_id, "; ".join(pol["reasons"]), "Contract agent")
+                status = "awaiting_approval"
+                ref = f"{crow['code']} · {po}"
+            eta_date = eta_iso
+            cost = total
+            self._event("ContractCalledOff", "contract", crow["id"],
+                        f"{crow['code']} called off for {so['code']} — {qty:g} {product['unit']} at £{float(crow['unit_price']):,.2f} ({new_called:g}/{float(crow['committed_qty']):g} used).",
+                        "success" if ste == "approved" else "warning")
         elif source in ("rental", "subscription"):
             sup = q1(self.conn, "SELECT * FROM suppliers WHERE id=?", (detail.get("supplier_id"),))
             offer = q1(self.conn, "SELECT * FROM offers WHERE id=?", (detail.get("offer_id"),))

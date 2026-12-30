@@ -12,6 +12,7 @@
     { id: "procure", label: "Procure", icon: "cart", group: "Workspace", primary: true },
     { id: "auction", label: "Reverse auction", icon: "tool", group: "Workspace", short: "Auction" },
     { id: "commerce", label: "Commerce", icon: "tag", group: "Workspace", short: "Commerce" },
+    { id: "contracts", label: "Contracts", icon: "lock", group: "Workspace", short: "Contracts" },
     { id: "suppliers", label: "Suppliers", icon: "globe", group: "Operations" },
     { id: "labour", label: "Labour & services", icon: "user", group: "Operations", short: "Labour" },
     { id: "inventory", label: "Inventory", icon: "box", group: "Operations", primary: true },
@@ -323,6 +324,33 @@
     ASCM.openSheet({ title: "Book " + w.name, sub: "Booking reserves the worker and blocks them from other quotes.", body });
   }
 
+  function newContractSheet() {
+    const c = mem.contracts || {};
+    const suppliers = (c.suppliers || []).filter((x) => (x.offer_count || 0) > 0 || true), products = c.products || [];
+    if (!suppliers.length || !products.length) { toast("Catalogue not loaded yet — open Contracts again", "error"); return; }
+    const in90 = new Date(Date.now() + 90 * 86400000).toISOString().slice(0, 10);
+    const body = '<form id="contract-form">' +
+      '<div class="field"><label>Title</label><input id="ct-title" class="input" placeholder="e.g. Structural steel framework 2028"></div>' +
+      '<div class="field"><label>Supplier</label><select id="ct-supplier" class="input">' + suppliers.map((x) => '<option value="' + x.id + '">' + esc(x.name) + " · " + esc(x.city) + "</option>").join("") + "</select></div>" +
+      '<div class="field"><label>Product</label><select id="ct-product" class="input">' + products.map((x) => '<option value="' + x.id + '">' + esc(x.name) + " (" + esc(x.unit) + ")" + (x.price_range && x.price_range.min ? " · list from " + gbp2(x.price_range.min) : "") + "</option>").join("") + "</select></div>" +
+      '<div class="field-row"><div class="field"><label>Locked unit price</label><input id="ct-price" class="input" type="number" min="0.01" step="0.01" required inputmode="decimal" placeholder="e.g. 842.80"></div>' +
+      '<div class="field"><label>Committed quantity</label><input id="ct-qty" class="input" type="number" min="1" step="any" value="50" required inputmode="decimal"></div></div>' +
+      '<div class="field"><label>End date</label><input id="ct-end" class="input" type="date" value="' + in90 + '" required></div>' +
+      '<div class="field"><label>Notes (optional)</label><input id="ct-notes" class="input" placeholder="Terms, delivery, indexation"></div>' +
+      '<button class="btn block" type="submit">' + icon("lock") + "Create framework contract</button></form>";
+    ASCM.openSheet({ title: "New framework contract", sub: "Lock a price and a committed volume with a supplier.", body });
+  }
+
+  function calloffSheet(id) {
+    const c = ((mem.contracts && mem.contracts.contracts) || []).find((x) => x.id === Number(id));
+    if (!c) return;
+    const body = '<div class="muted small mb-12"><b>' + esc(c.code) + " · " + esc(c.title) + "</b><br>" + esc(c.supplier_name) + " · locked " + gbp2(c.unit_price) + " / " + esc(c.unit) + " · " + num(c.remaining) + " " + esc(c.unit) + " remaining · ends " + esc(fmtDate(c.end_date)) + "</div>" +
+      '<form id="calloff-form" data-id="' + c.id + '"><div class="field"><label>Quantity (' + esc(c.unit) + ')</label><input id="co-qty" class="input" type="number" min="0.01" step="any" max="' + c.remaining + '" value="' + Math.min(Number(c.remaining), 5) + '" required inputmode="decimal"></div>' +
+      '<div class="field"><label>Note (optional)</label><input id="co-note" class="input" placeholder="e.g. for Riverside Phase 2"></div>' +
+      '<button class="btn block" type="submit">' + icon("send") + "Call off at the locked price</button></form>";
+    ASCM.openSheet({ title: "Call off " + c.code, sub: "Raises a purchase order at the contract rate.", body });
+  }
+
   function moreMenu() {
     const body = '<div class="col gap-8">' + NAV.filter((n) => !n.primary).map((n) => '<button class="list-item click" style="border:1px solid var(--line);border-radius:13px;padding:11px 12px" data-action="nav" data-view="' + n.id + '"><div class="avatar violet">' + icon(n.icon) + '</div><div class="li-main"><div class="li-title">' + esc(n.label) + '</div><div class="li-sub">' + esc(n.group) + '</div></div>' + icon("chevron") + "</button>").join("") + "</div>";
     ASCM.openSheet({ title: "All workspaces", sub: "Everything in the session", body });
@@ -467,6 +495,8 @@
           return;
         }
         case "new-so": newSalesOrderSheet(); return;
+        case "new-contract": newContractSheet(); return;
+        case "calloff": calloffSheet(el.dataset.id); return;
         case "so-sheet": {
           const detail = await apiGet("/sales-orders/" + el.dataset.id);
           soSheet(detail); return;
@@ -648,6 +678,32 @@
           toast(detail.code + " created — " + gbp2(detail.subtotal) + " on " + detail.channel_name, "success");
           await loadCurrent(false);
           soSheet(detail);
+        } catch (err) { restore(); handleError(err); }
+        return;
+      }
+      if (form.id === "contract-form") {
+        const body = { title: document.getElementById("ct-title").value, supplier_id: Number(document.getElementById("ct-supplier").value), product_id: Number(document.getElementById("ct-product").value), unit_price: Number(document.getElementById("ct-price").value), committed_qty: Number(document.getElementById("ct-qty").value), end_date: document.getElementById("ct-end").value, notes: document.getElementById("ct-notes").value };
+        if (!(body.unit_price > 0) || !(body.committed_qty > 0)) { toast("Locked price and quantity must be greater than zero", "error"); return; }
+        const btn = form.querySelector('button[type="submit"]'); const restore = busy(btn, "Creating");
+        try {
+          const c = await apiPost("/contracts", body);
+          ASCM.closeSheet();
+          toast("Contract " + c.code + " created — " + num(c.committed_qty) + " " + c.unit + " locked at " + gbp2(c.unit_price), "success");
+          await loadCurrent(false);
+        } catch (err) { restore(); handleError(err); }
+        return;
+      }
+      if (form.id === "calloff-form") {
+        const qty = Number(document.getElementById("co-qty").value);
+        if (!(qty > 0)) { toast("Quantity must be greater than zero", "error"); return; }
+        const btn = form.querySelector('button[type="submit"]'); const restore = busy(btn, "Calling off");
+        try {
+          const res = await apiPost("/contracts/" + form.dataset.id + "/calloff", { qty: qty });
+          if (!res || res.ok === false) { restore(); toast((res && res.message) || "Call-off failed", "error"); return; }
+          ASCM.closeSheet();
+          toast(res.contract.code + " called off — " + res.order.po_number + " created", "success");
+          await loadCurrent(false);
+          orderResultSheet(res, "Contract call-off raised", res.contract.code + " · " + num(qty) + " " + res.contract.unit + " at " + gbp2(res.contract.unit_price));
         } catch (err) { restore(); handleError(err); }
         return;
       }

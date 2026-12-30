@@ -373,7 +373,7 @@
         else if (match === "INCOMPATIBLE") reason = "Incompatible specification";
         else if (valid && valid < todayStr) reason = "Offer has expired";
         else if (qscore < minQuality) reason = "Quality " + qscore.toFixed(2) + " below minimum " + minQuality.toFixed(2);
-        else if (num(o.stock_qty) < qty) reason = "Insufficient stock (" + num(o.stock_qty) + " " + cp.unit + " available)";
+        else if (num(o.stock_qty) < qty && !["rental", "subscription"].includes(product.commerce_type || "materials")) reason = "Insufficient stock (" + num(o.stock_qty) + " " + cp.unit + " available)";
         else if (product.cold_chain && !num(o.cold_chain)) reason = "Cold-chain capability required";
         else if (product.shelf_life_days !== null && product.shelf_life_days !== undefined && landed.eta_days > Math.max(0, num(product.shelf_life_days) - 1)) reason = "Shelf life (" + num(product.shelf_life_days) + "d) too short for delivery window (" + landed.eta_days + "d)";
         else if (maxUnit !== null && maxUnit !== undefined && num(o.unit_price) > num(maxUnit)) reason = "Unit price above maximum £" + num(maxUnit).toLocaleString();

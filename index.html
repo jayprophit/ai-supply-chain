@@ -42,15 +42,15 @@ h2.sec{font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--f
 <body>
 <div class="wrap">
   <header class="hero">
-    <div class="eyebrow"><i></i>AI Supply Chain · Management System · v1.3.0</div>
+    <div class="eyebrow"><i></i>AI Supply Chain · Management System · v1.4.0</div>
     <h1>One supply chain for every kind of commerce.</h1>
     <p>From a bricklayer's day rate to a sandwich platter, a software licence, a marketplace order or a pallet of steel — AI Supply Chain finds the best source, prices the true landed cost, enforces policy, and keeps stock, deliveries and crews moving. Explainable at every step, governed by humans on anything that spends money.</p>
     <div class="pills">
-      <span class="pill ok">152 Python tests</span>
-      <span class="pill ok">88 in-app checks</span>
-      <span class="pill cy">59 REST endpoints</span>
-      <span class="pill vi">12 workspaces</span>
-      <span class="pill">30 tables</span>
+      <span class="pill ok">167 Python tests</span>
+      <span class="pill ok">100 in-app checks</span>
+      <span class="pill cy">62 REST endpoints</span>
+      <span class="pill vi">13 workspaces</span>
+      <span class="pill">31 tables</span>
       <span class="pill">0 dependencies</span>
       <span class="pill">Python stdlib + SQLite</span>
     </div>
@@ -66,6 +66,7 @@ h2.sec{font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--f
   <div class="grid">
     <div class="card"><span class="tag">All commerce</span><h3>Any product, any channel</h3><p>Local shop / POS, online store, Amazon FBA and seller-fulfilled, eBay, Etsy, wholesale, trade counter, phone and food-delivery app. Physical goods, materials, food, digital, labour and transport services.</p></div>
     <div class="card"><span class="tag">Fulfilment engine</span><h3>Stock · supplier · dropship · marketplace · digital · labour · transport</h3><p>Every option scored on cost, speed, quality, risk and sustainability — with cold-chain and shelf-life rules for food, skill and certification checks for labour, instant delivery for digital, and channel fees for true margin.</p></div>
+    <div class="card"><span class="tag">Contracts</span><h3>Locked prices, call-off pricing</h3><p>Framework agreements with committed volumes and expiry tracking. Active contracts appear in every fulfilment quote, switch advice to “Use contract”, and call-offs raise POs at the locked rate.</p></div>
     <div class="card"><span class="tag">Rental & subscriptions</span><h3>Hire with deposits, recurring deliveries</h3><p>Plant and tool hire with refundable deposits, return dates and late fees; subscriptions for milk rounds, coffee and PPE boxes with deliver-next, pause, resume and cancel.</p></div>
     <div class="card"><span class="tag">Price intelligence</span><h3>Buy now, wait, lock price or buy bulk</h3><p>30/90-day price movement, forecast, volatility and liquidity per product — turned into one clear recommendation with reasons and a trend chart inside every fulfilment quote.</p></div>
     <div class="card"><span class="tag">Procurement</span><h3>Requirement → governed purchase</h3><p>Seven-agent pipeline: matching → discovery → quality → landed cost → risk → recommendation. Reverse auction for RFQs, policy-gated approvals, and a full audit trail.</p></div>
@@ -74,12 +75,13 @@ h2.sec{font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--f
     <div class="card"><span class="tag">Resilience</span><h3>Digital twin &amp; fleet</h3><p>Supplier failure, route disruption, demand spike and price-shock simulations with exposure, resilience score, timeline and mitigation playbook. Robot fleet with safety guards, IoT devices and adaptive comms.</p></div>
   </div>
 
-  <h2 class="sec">Twelve workspaces</h2>
+  <h2 class="sec">Thirteen workspaces</h2>
   <div class="ws">
     <div><b>Overview</b>KPIs &amp; AI pipeline</div>
     <div><b>Procure</b>Agent analysis</div>
     <div><b>Reverse auction</b>Live bids &amp; award</div>
     <div><b>Commerce</b>Any-channel fulfilment</div>
+    <div><b>Contracts</b>Locked prices</div>
     <div><b>Suppliers</b>Supply base</div>
     <div><b>Labour &amp; services</b>Worker pool</div>
     <div><b>Inventory</b>Self-restocking</div>
@@ -95,7 +97,7 @@ h2.sec{font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--f
     <p>No third-party packages. Python 3 + SQLite only. The front end also runs fully offline in any browser using the identical in-browser demo engine.</p>
 <pre>cd backend
 python3 run.py --port 8787 --reset        # live API + app at http://127.0.0.1:8787
-python3 -m unittest discover -s tests     # 152 tests — engines, service, commerce, market, hire, HTTP
+python3 -m unittest discover -s tests     # 167 tests — engines, service, commerce, market, hire, contracts, HTTP
 
 python3 tools/export_demo.py              # regenerate offline demo data
 python3 ../tools/build_panel.py           # rebuild offline panel + standalone report</pre>

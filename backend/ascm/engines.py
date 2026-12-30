@@ -545,6 +545,7 @@ ADVICE_META = {
     "BUY_BULK": {"label": "Buy bulk", "tone": "warn"},
     "USE_ALTERNATIVE": {"label": "Use alternative", "tone": "warn"},
     "SOURCE_LOCALLY": {"label": "Source locally", "tone": "ok"},
+    "USE_CONTRACT": {"label": "Use contract", "tone": "ok"},
 }
 
 
@@ -562,7 +563,8 @@ def price_series(product_id: int, change_pct: float, points: int = 30) -> list[f
 
 
 def price_advice(product: dict, signal: dict, days_available: int | None = None, qty: float = 1.0,
-                 bulk: dict | None = None, alt: dict | None = None, local: dict | None = None) -> dict:
+                 bulk: dict | None = None, alt: dict | None = None, local: dict | None = None,
+                 contract: dict | None = None) -> dict:
     """Turn market signals + live sourcing facts into a concrete buying recommendation."""
     name = product.get("name", "Item")
     change30 = float(signal.get("change_30d") or 0)
@@ -573,7 +575,12 @@ def price_advice(product: dict, signal: dict, days_available: int | None = None,
     liquidity = signal.get("liquidity") or "medium"
     reasons: list[str] = []
 
-    if days_available is not None and days_available <= 2:
+    if contract and float(contract.get("remaining") or 0) >= qty:
+        advice = "USE_CONTRACT"
+        reasons.append(f"Framework contract {contract.get('code')} locks {name} at £{float(contract.get('unit_price') or 0):,.2f} with {float(contract.get('remaining') or 0):g} units remaining.")
+        reasons.append(f"Calling off draws down committed volume and insulates the order from the {change30:+.1f}% 30-day market move.")
+        reasons.append(f"Contract runs to {contract.get('end_date')} — use it before the rate expires or the volume runs out.")
+    elif days_available is not None and days_available <= 2:
         advice = "BUY_NOW"
         reasons.append(f"You need it in {max(0, days_available)} day(s) — there is no time to wait for a better price.")
         reasons.append(f"The market moved {change30:+.1f}% over 30 days; securing supply now protects the schedule.")
@@ -631,7 +638,7 @@ def price_advice(product: dict, signal: dict, days_available: int | None = None,
         "volatility": vol, "confidence": conf, "liquidity": liquidity,
         "series": price_series(int(product.get("id") or 0), change30 if change30 else forecast),
         "window_days": 30, "qty": qty, "days_available": days_available,
-        "bulk": bulk, "alt": alt, "local": local,
+        "bulk": bulk, "alt": alt, "local": local, "contract": contract,
     }
 
 
