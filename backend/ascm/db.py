@@ -410,6 +410,18 @@ CREATE TABLE IF NOT EXISTS sales_orders (
     fulfilled_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS market_signals (
+    product_id INTEGER PRIMARY KEY REFERENCES products(id),
+    price_index REAL DEFAULT 100,
+    change_30d REAL DEFAULT 0,
+    change_90d REAL DEFAULT 0,
+    forecast_30d REAL DEFAULT 0,
+    volatility REAL DEFAULT 0.08,
+    confidence REAL DEFAULT 0.7,
+    liquidity TEXT DEFAULT 'medium',
+    note TEXT
+);
+
 CREATE TABLE IF NOT EXISTS sales_order_items (
     id INTEGER PRIMARY KEY,
     sales_order_id INTEGER REFERENCES sales_orders(id),

@@ -196,6 +196,74 @@ class CommerceMixin:
             SELECT b.*, w.name AS worker_name, w.trade, w.city FROM labour_bookings b
             JOIN workers w ON w.id = b.worker_id ORDER BY b.created_at DESC, b.id DESC""")
 
+    def list_market_signals(self):
+        return q(self.conn, """
+            SELECT m.*, p.name AS product_name, p.unit, p.commerce_type
+            FROM market_signals m JOIN products p ON p.id = m.product_id
+            ORDER BY m.product_id""")
+
+    def price_advice(self, product_id, qty=1.0, required_by=None, channel_id=None, lat=None, lon=None):
+        """Combine market signals with live sourcing facts into a buying-advice brief."""
+        product = self._product(int(product_id))
+        if not product:
+            raise ServiceError("Unknown product", 404)
+        try:
+            qty = float(qty if qty not in (None, "") else 1)
+        except (TypeError, ValueError):
+            raise ServiceError("qty must be numeric", 422)
+        if qty <= 0:
+            raise ServiceError("qty must be greater than zero", 422)
+        signal = q1(self.conn, "SELECT * FROM market_signals WHERE product_id=?", (product["id"],)) or {}
+        today = engines.today_date()
+        due = engines.parse_date(required_by)
+        days_avail = (due - today).days if due else None
+        # nearest volume price break (within reach of the requested quantity)
+        bulk = None
+        for o in q(self.conn, """
+                SELECT o.*, s.name AS supplier_name FROM offers o JOIN suppliers s ON s.id = o.supplier_id
+                WHERE o.product_id=? AND s.banned=0 AND o.discount_min_qty>0
+                  AND o.discount_min_qty>? AND o.discount_min_qty*0.65<=?
+                ORDER BY o.discount_pct DESC""", (product["id"], qty, qty)):
+            bulk = {"supplier": o["supplier_name"], "discount_pct": float(o["discount_pct"] or 0),
+                    "min_qty": float(o["discount_min_qty"] or 0), "offer_id": o["id"]}
+            break
+        lat = float(lat) if lat not in (None, "") else 53.4808
+        lon = float(lon) if lon not in (None, "") else -2.2426
+        min_q = float(self.policies().get("default_min_quality", 0.8))
+        cands = self._candidate_set(product, qty, required_by, lat, lon, min_q, allow_substitutes=True)
+        feasible = [c for c in cands if not c.get("excluded_reason")]
+        own = [c for c in feasible if c["product_id"] == product["id"]]
+        other = [c for c in feasible if c["product_id"] != product["id"]
+                 and c.get("match_level") in ("COMPATIBLE", "APPROVED_SUBSTITUTE")
+                 and c.get("source") == "supplier"]
+        alt = None
+        local = None
+        if own:
+            best_own = min(own, key=lambda c: c["landed"]["total"])
+            if other and best_own["landed"]["total"] > 0:
+                best_alt = min(other, key=lambda c: c["landed"]["total"])
+                saving = 1.0 - best_alt["landed"]["total"] / best_own["landed"]["total"]
+                if saving >= 0.015:
+                    alt = {"name": best_alt["product"]["name"], "supplier": best_alt["supplier"]["name"],
+                           "saving_pct": round(saving, 3), "total": best_alt["landed"]["total"]}
+            near = [c for c in own if float(c.get("distance_km") or 999) <= 25]
+            if near and float(best_own.get("distance_km") or 0) > 40:
+                nb = min(near, key=lambda c: c["landed"]["total"])
+                premium = (nb["landed"]["total"] / best_own["landed"]["total"]) - 1 if best_own["landed"]["total"] else 1
+                if premium <= 0.04:
+                    local = {"supplier": nb["supplier"]["name"], "distance_km": nb["distance_km"],
+                             "premium_pct": round(max(0.0, premium), 3)}
+        out = engines.price_advice(product, signal, days_avail, qty, bulk=bulk, alt=alt, local=local)
+        out["product_id"] = product["id"]
+        out["product_name"] = product["name"]
+        out["unit"] = product["unit"]
+        out["commerce_type"] = product.get("commerce_type") or "materials"
+        out["query"] = {"qty": qty, "required_by": required_by, "channel_id": channel_id, "lat": lat, "lon": lon}
+        out["signal_note"] = signal.get("note")
+        out["price_index"] = float(signal.get("price_index") or 100)
+        out["generated_at"] = engines.now_iso()
+        return out
+
     def commerce_summary(self):
         prod_rows = q(self.conn, "SELECT * FROM products")
         by_type: dict[str, int] = {}
@@ -420,11 +488,16 @@ class CommerceMixin:
         recommended = eligible[0] if eligible else None
         if recommended:
             recommended["recommended"] = True
+        try:
+            advice = self.price_advice(product["id"], qty, required_by)
+        except Exception:
+            advice = None
         return {
             "product": product, "qty": qty, "channel": channel, "required_by": required_by,
             "generated_at": engines.now_iso(), "days_available": days_avail,
             "options": scored, "eligible_count": len(eligible), "recommended": recommended,
             "channel_fee_pct": float(channel.get("fee_pct") or 0) if channel else None,
+            "advice": advice,
         }
 
     # ------------------------------------------------------------------ #

@@ -2,6 +2,29 @@
 
 All notable changes to **AI Supply Chain** (the AI Supply Chain Management System).
 
+## [1.2.0] — 2026-12-30 · Market intelligence release
+
+### Added
+- **Market price intelligence & buying advice**
+  - `market_signals` table (28 tables total): 30-day and 90-day price movement, 30-day forecast, volatility,
+    confidence, liquidity and a market note for all 36 products.
+  - Deterministic 30-day price-index series and six recommendations in `engines.price_advice()`:
+    **Buy now**, **Wait**, **Lock price**, **Buy bulk**, **Use alternative**, **Source locally** — each with
+    plain-language reasons.
+  - Advice rules combine market signals with live sourcing facts: urgency (≤ 2 days), reachable volume price
+    breaks, rising/volatile markets, easing markets, cheaper compatible substitutes (≥ 1.5%) and near-local
+    suppliers (≤ 25 km, ≤ 4% premium).
+  - `GET /api/market/signals` and `GET /api/market/advice?product_id&qty&required_by` (54 endpoints total).
+  - Every `GET /api/fulfilment/options` quote now embeds an `advice` block.
+  - Commerce workspace shows a Market intelligence card: label, 30-day change pill, forecast, volatility,
+    sparkline of the price index, 90-day change, confidence and reasons.
+  - Hi-Vis Vest gains an 8% volume price break at 40 units so retail bulk advice is demonstrable.
+- Tests: `backend/tests/test_market.py` (20 new tests — engine rules, service advice cases, API) and 8 new
+  in-app JS checks (78 total).
+
+### Changed
+- Version 1.2.0 across backend, report, docs and landing page; test counts and endpoint/table numbers updated.
+
 ## [1.1.0] — 2026-12-30 · All-commerce release
 
 ### Added

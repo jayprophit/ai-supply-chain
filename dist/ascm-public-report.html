@@ -504,7 +504,7 @@ body { padding: 0; }
   window.ASCM_REPORT = {
     title: "AI Supply Chain Management System",
     subtitle: "Public Report — Genesis-aligned procurement, inventory, logistics and robotics coordination",
-    version: "1.1.0",
+    version: "1.2.0",
     published: "Public edition",
     sections: [
       {
@@ -515,7 +515,7 @@ body { padding: 0; }
 <div class="report-callout"><strong>Origin.</strong> This build continues a long-running Genesis design thread covering automated procurement, dynamic restocking, supplier discovery, multi-tier bidding, communications, digital twins, IoT and future robotics. The thread asked for one system that serves a sole trader and an enterprise alike — and that keeps humans in control of consequential spending.</div>
 <p>The delivered system is a complete full-stack application: a dependency-free Python backend (stdlib + SQLite) exposing a REST API, and a rich, mobile-first web front end that runs against the live API or an identical in-browser demo engine.</p><p><strong>It is not limited to construction.</strong> The same sourcing engine now handles every commerce type — local shop and trade-counter sales, online stores, marketplaces (Amazon, Amazon Fresh, eBay and Etsy-style connectors), food with shelf-life and cold-chain rules, digital goods with instant delivery, labour and trades booked from a vetted worker pool, and transport/delivery services — with stock, supplier orders, dropship, marketplace purchase and service booking compared side by side.</p>
 <ul>
-<li><strong>Backend:</strong> 8 cooperating domain engines, 27 tables, 52 REST endpoints, 114 automated tests passing (+ 70 in-app JS checks).</li>
+<li><strong>Backend:</strong> 8 cooperating domain engines, 28 tables, 54 REST endpoints, 134 automated tests passing (+ 78 in-app JS checks).</li>
 <li><strong>Front end:</strong> 12 workspaces — Overview, Procure, Reverse Auction, Commerce (any-channel fulfilment), Suppliers, Labour &amp; services, Inventory, Logistics, Robotics &amp; Comms, Digital Twin, Governance, Public Report.</li>
 <li><strong>Governance:</strong> configurable approval limits, daily spend caps, preferred-supplier rules, substitution controls and an IP/maturity register.</li>
 </ul>`
@@ -548,8 +548,8 @@ body { padding: 0; }
 <tr><th>Layer</th><th>Components</th><th>Responsibility</th></tr>
 <tr><td>Decision engines</td><td>matching · landed cost · scoring · policy · inventory economics · routing · protocol selection</td><td>Deterministic, unit-tested rules. No I/O.</td></tr>
 <tr><td>Service layer</td><td><code>SupplyChainService</code></td><td>Orchestration, workflows, events, audit, digital-twin simulations.</td></tr>
-<tr><td>Persistence</td><td>SQLite (27 tables)</td><td>Suppliers, offers, requirements, RFQs, bids, orders, inventory, movements, shipments, robots, devices, protocols, policies, approvals, events, audit, IP register, plus channels, marketplace_offers, workers, delivery_services, labour_bookings, sales_orders and sales_order_items.</td></tr>
-<tr><td>API</td><td><code>http.server</code> JSON API + static hosting</td><td>52 endpoints, CORS, path-traversal-safe static serving.</td></tr>
+<tr><td>Persistence</td><td>SQLite (28 tables)</td><td>Suppliers, offers, requirements, RFQs, bids, orders, inventory, movements, shipments, robots, devices, protocols, policies, approvals, events, audit, IP register, plus channels, marketplace_offers, workers, delivery_services, labour_bookings, sales_orders and sales_order_items.</td></tr>
+<tr><td>API</td><td><code>http.server</code> JSON API + static hosting</td><td>54 endpoints, CORS, path-traversal-safe static serving.</td></tr>
 <tr><td>Front end</td><td>Vanilla JS SPA · CSS design system · SVG charts</td><td>Real API in server mode; identical JS demo engine when opened offline.</td></tr>
 </table>
 <h3>Requirement-to-reorder flow</h3>
@@ -591,7 +591,7 @@ body { padding: 0; }
 <p>Orders evaluate seven rules: supplier not blocked, maximum order value, daily spend cap, auto-approval threshold, supplier risk ceiling, approved-supplier list, and substitution rule. The outcome is <strong>AUTO_APPROVED</strong>, <strong>APPROVAL_REQUIRED</strong> or <strong>BLOCKED</strong>, with a reason for every failed check.</p>
 <h3>Inventory economics</h3>
 <p>EOQ = √(2 × annual demand × £45 order cost ÷ (unit cost × 22% holding rate)); suggested replenishment covers the reorder gap, lead-time demand and EOQ, capped by maximum stock. Days of cover drives urgency (critical / high / moderate).</p>
-<h3>All-commerce fulfilment</h3><p>For any product or service and sales channel, the engine compares <strong>stock</strong> (warehouse or shop stockroom), <strong>supplier purchase orders</strong>, <strong>dropship</strong>, <strong>marketplace listings</strong> (price + shipping + delivery days + rating, with cold-chain and shelf-life eligibility checks), <strong>instant digital delivery</strong>, <strong>labour bookings</strong> (skill and certification matching against the worker pool) and <strong>transport services</strong>. Options are scored: cost 45%, speed 20%, quality 20%, risk 10%, sustainability 5% — with due-date lateness penalties. Sales orders deduct channel fees (0%–25%) and report true margin. Food lines require cold-chain capability and enough remaining shelf life; labour lines require the right cards (CSCS, JIB, Driving Licence, Food Hygiene…).</p><h3>Adaptive communications</h3>
+<h3>Market intelligence &amp; buying advice</h3><p>Every product carries a market signal — 30-day and 90-day price movement, a 30-day forecast, volatility, confidence and liquidity. Combined with live sourcing facts, the engine issues one clear recommendation: <strong>Buy now</strong>, <strong>Wait</strong>, <strong>Lock price</strong>, <strong>Buy bulk</strong>, <strong>Use alternative</strong> or <strong>Source locally</strong> — with the reasons and a 30-day price-index chart. Urgency overrides the market; a nearby price break triggers Buy bulk; rising or volatile markets trigger Lock price; easing markets trigger Wait; a cheaper compatible substitute triggers Use alternative; a near-local supplier with a small premium triggers Source locally.</p><h3>All-commerce fulfilment</h3><p>For any product or service and sales channel, the engine compares <strong>stock</strong> (warehouse or shop stockroom), <strong>supplier purchase orders</strong>, <strong>dropship</strong>, <strong>marketplace listings</strong> (price + shipping + delivery days + rating, with cold-chain and shelf-life eligibility checks), <strong>instant digital delivery</strong>, <strong>labour bookings</strong> (skill and certification matching against the worker pool) and <strong>transport services</strong>. Options are scored: cost 45%, speed 20%, quality 20%, risk 10%, sustainability 5% — with due-date lateness penalties. Sales orders deduct channel fees (0%–25%) and report true margin. Food lines require cold-chain capability and enough remaining shelf life; labour lines require the right cards (CSCS, JIB, Driving Licence, Food Hygiene…).</p><h3>Adaptive communications</h3>
 <p>Link-layer protocols are filtered by environment and availability (future technologies are never selectable), then scored on bandwidth, latency, reliability, energy and cost under a traffic profile (balanced, throughput, latency, reliability, energy, cost). The top three form the adaptive fallback chain.</p>`
       },
       {
@@ -600,7 +600,7 @@ body { padding: 0; }
         html: `
 <ul>
 <li><strong>Overview</strong> — KPIs, AI procurement pipeline, low-stock alerts, spend by category, supplier performance, live event feed.</li>
-<li><strong>Procure</strong> — requirements list, three-step “new requirement” flow, animated seven-agent pipeline, ranked candidates with landed-cost breakdowns and the recommended option (works for materials, retail goods, food, digital, labour and transport services).</li><li><strong>Commerce</strong> — fulfilment-options comparison for any product × channel (stock · supplier · dropship · marketplace · digital · labour · transport), sales channels with fee economics, and mixed-item sales orders planned and fulfilled in one tap.</li><li><strong>Labour &amp; services</strong> — worker pool with skills, certifications, ratings and day rates; book or release workers; bookings feed the same supply engine.</li>
+<li><strong>Procure</strong> — requirements list, three-step “new requirement” flow, animated seven-agent pipeline, ranked candidates with landed-cost breakdowns and the recommended option (works for materials, retail goods, food, digital, labour and transport services).</li><li><strong>Commerce</strong> — fulfilment-options comparison for any product × channel (stock · supplier · dropship · marketplace · digital · labour · transport), market-intelligence advice with a 30-day trend chart (Buy now / Wait / Lock price / Buy bulk / Use alternative / Source locally), sales channels with fee economics, and mixed-item sales orders planned and fulfilled in one tap.</li><li><strong>Labour &amp; services</strong> — worker pool with skills, certifications, ratings and day rates; book or release workers; bookings feed the same supply engine.</li>
 <li><strong>Reverse auction</strong> — RFQ list, live bid board with landed cost per bid, cheapest vs AI-recommended, “simulate incoming bid” sandbox, award with policy evaluation.</li>
 <li><strong>Suppliers</strong> — searchable directory with rating, on-time, risk, quality, sustainability and certifications.</li>
 <li><strong>Inventory</strong> — stock health, reorder proposals with EOQ and sourcing recommendation, one-tap replenishment (approval or auto), manual adjustments, movement ledger.</li>
@@ -644,7 +644,7 @@ body { padding: 0; }
         id: "api",
         title: "API surface",
         html: `
-<p>All endpoints return JSON. Mutating endpoints write domain events and audit rows. The API now spans 52 endpoints across 27 tables, including the all-commerce layer (channels, marketplaces, workers, delivery services, sales orders and fulfilment options).</p>
+<p>All endpoints return JSON. Mutating endpoints write domain events and audit rows. The API now spans 54 endpoints across 28 tables, including the all-commerce layer (channels, marketplaces, workers, delivery services, sales orders and fulfilment options).</p>
 <table>
 <tr><th>Area</th><th>Endpoints</th></tr>
 <tr><td>Overview &amp; report</td><td><code>GET /api/health</code> · <code>GET /api/overview</code> · <code>GET /api/report</code></td></tr>
@@ -655,7 +655,7 @@ body { padding: 0; }
 <tr><td>Inventory</td><td><code>GET /api/inventory</code> · <code>GET /api/inventory/proposals</code> · <code>POST /api/inventory/{id}/replenish|adjust</code> · <code>GET /api/stock-movements</code></td></tr>
 <tr><td>Logistics</td><td><code>GET /api/shipments</code> · <code>POST /api/logistics/route</code></td></tr>
 <tr><td>Robotics &amp; comms</td><td><code>GET /api/robots</code> · <code>POST /api/robots/{id}/assign</code> · <code>GET /api/robot-tasks</code> · <code>GET /api/devices</code> · <code>GET /api/protocols</code> · <code>POST /api/protocols/select</code></td></tr>
-<tr><td>All-commerce</td><td><code>GET /api/channels</code> · <code>GET /api/marketplace-offers</code> · <code>GET /api/workers</code> · <code>GET /api/labour-bookings</code> · <code>GET /api/delivery-services</code> · <code>GET /api/commerce/summary</code> · <code>GET /api/fulfilment/options</code> · <code>GET/POST /api/sales-orders</code> · <code>GET /api/sales-orders/{id}</code> · <code>POST /api/sales-orders/{id}/fulfil</code> · <code>POST /api/workers/{id}/book|release</code></td></tr><tr><td>Digital twin</td><td><code>POST /api/twin/simulate</code></td></tr>
+<tr><td>All-commerce</td><td><code>GET /api/channels</code> · <code>GET /api/marketplace-offers</code> · <code>GET /api/workers</code> · <code>GET /api/labour-bookings</code> · <code>GET /api/delivery-services</code> · <code>GET /api/commerce/summary</code> · <code>GET /api/fulfilment/options</code> · <code>GET/POST /api/sales-orders</code> · <code>GET /api/sales-orders/{id}</code> · <code>POST /api/sales-orders/{id}/fulfil</code> · <code>POST /api/workers/{id}/book|release</code></td></tr><tr><td>Market intelligence</td><td><code>GET /api/market/signals</code> · <code>GET /api/market/advice</code> (also embedded in every fulfilment quote)</td></tr><tr><td>Digital twin</td><td><code>POST /api/twin/simulate</code></td></tr>
 <tr><td>Governance</td><td><code>GET/POST /api/policies</code> · <code>GET /api/events</code> · <code>GET /api/audit</code> · <code>GET /api/ip-registry</code></td></tr>
 </table>`
       },
@@ -665,14 +665,14 @@ body { padding: 0; }
         html: `
 <pre style="overflow:auto;background:rgba(4,9,20,.65);border:1px solid var(--line);border-radius:12px;padding:10px 12px;font-family:var(--mono);font-size:11px;line-height:1.55">cd backend
 python3 run.py --port 8787 --reset        # live API + front end at http://127.0.0.1:8787
-python3 -m unittest discover -s tests     # 114 tests — engines, service, HTTP, commerce
+python3 -m unittest discover -s tests     # 134 tests — engines, service, HTTP, commerce, market
 
 python3 tools/export_demo.py              # regenerate frontend/demo-data.js
 python3 ../tools/build_panel.py           # rebuild the single-file offline panel + public report</pre>
 <p>The front end automatically uses the live API when served over HTTP, and falls back to an in-browser implementation of the same rules when opened without a backend — so the demo is fully interactive either way. A seeded mixed-channel example is included: a food-app sales order awaiting fulfilment, a fulfilled online-store order combining marketplace and stock sourcing, and a booked site cleaner.</p>
 <h3>Verification summary</h3>
 <ul>
-<li>114 automated Python tests + 70 in-app JS checks: spec matching, landed cost, scoring, policy, inventory, routing, protocols, all-commerce fulfilment (marketplace, cold chain, digital, labour, transport), sales-order workflows, full service flows and a live HTTP server.</li>
+<li>134 automated Python tests + 78 in-app JS checks: spec matching, landed cost, scoring, policy, inventory, routing, protocols, all-commerce fulfilment (marketplace, cold chain, digital, labour, transport), sales-order workflows, full service flows and a live HTTP server.</li>
 <li>All tests pass on Python 3.14 with SQLite 3.54 and zero third-party packages.</li>
 <li>Static file serving blocks path traversal; API errors return structured JSON.</li>
 </ul>`
@@ -698,5 +698,5 @@ python3 ../tools/build_panel.py           # rebuild the single-file offline pane
   };
 })();
 </script><script>
-(function(){var R=window.ASCM_REPORT;var el=document.getElementById('report');var toc=R.sections.map(function(s){return '<a href="#rp-'+s.id+'">'+s.title+'</a>';}).join('');var secs=R.sections.map(function(s){return '<section class="card rp-section" id="rp-'+s.id+'"><h2>'+s.title+'</h2>'+s.html+'</section>';}).join('');el.innerHTML='<div class="rp-top"><div><div class="eyebrow">Public report · '+R.published+'</div><h1>'+R.title+'</h1><p>'+R.subtitle+'</p></div><button class="btn sm ghost print-btn" onclick="window.print()">Print / PDF</button></div>'+'<div class="rp-hero"><div class="eyebrow violet">AI Supply Chain Management System · v'+R.version+'</div><h1>'+R.title+'</h1><p style="color:#b6c4dd;font-size:14px;max-width:62ch;margin:0">'+R.subtitle+'</p>+'<div class="row wrap gap-6" style="margin-top:14px"><span class="pill ok"><i></i>Full-stack build</span><span class="pill cyan"><i></i>114 tests passing</span><span class="pill violet"><i></i>52 REST endpoints</span><span class="pill"><i></i>Zero third-party dependencies</span></div></div>'+'<nav class="rp-toc">'+toc+'</nav><div class="report-body">'+secs+'</div>'+'<div class="rp-foot">Generated 30 Dec 2026 · '+R.title+' v'+R.version+' · Public-facing summary — not legal advice.</div>';})();
+(function(){var R=window.ASCM_REPORT;var el=document.getElementById('report');var toc=R.sections.map(function(s){return '<a href="#rp-'+s.id+'">'+s.title+'</a>';}).join('');var secs=R.sections.map(function(s){return '<section class="card rp-section" id="rp-'+s.id+'"><h2>'+s.title+'</h2>'+s.html+'</section>';}).join('');el.innerHTML='<div class="rp-top"><div><div class="eyebrow">Public report · '+R.published+'</div><h1>'+R.title+'</h1><p>'+R.subtitle+'</p></div><button class="btn sm ghost print-btn" onclick="window.print()">Print / PDF</button></div>'+'<div class="rp-hero"><div class="eyebrow violet">AI Supply Chain Management System · v'+R.version+'</div><h1>'+R.title+'</h1><p style="color:#b6c4dd;font-size:14px;max-width:62ch;margin:0">'+R.subtitle+'</p>+'<div class="row wrap gap-6" style="margin-top:14px"><span class="pill ok"><i></i>Full-stack build</span><span class="pill cyan"><i></i>134 tests passing</span><span class="pill violet"><i></i>54 REST endpoints</span><span class="pill"><i></i>Zero third-party dependencies</span></div></div>'+'<nav class="rp-toc">'+toc+'</nav><div class="report-body">'+secs+'</div>'+'<div class="rp-foot">Generated 30 Dec 2026 · '+R.title+' v'+R.version+' · Public-facing summary — not legal advice.</div>';})();
 </script></body></html>

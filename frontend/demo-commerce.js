@@ -210,7 +210,9 @@
     const scored = eligibleOpts.concat(ineligible);
     const rec = eligibleOpts[0] || null;
     if (rec) rec.recommended = true;
-    return { product, qty, channel, required_by: requiredBy || null, generated_at: U.nowISO(), days_available: daysAvail, options: scored, eligible_count: eligibleOpts.length, recommended: rec, channel_fee_pct: channel ? U.num(channel.fee_pct) : null };
+    let advice = null;
+    try { advice = this.priceAdvice(product.id, qty, requiredBy); } catch (e) { advice = null; }
+    return { product, qty, channel, required_by: requiredBy || null, generated_at: U.nowISO(), days_available: daysAvail, options: scored, eligible_count: eligibleOpts.length, recommended: rec, channel_fee_pct: channel ? U.num(channel.fee_pct) : null, advice };
   };
 
   /* ---------------- sales orders ---------------- */
@@ -422,6 +424,131 @@
     return out;
   };
 
+  /* ---------------- market price intelligence ---------------- */
+  const ADVICE_META = {
+    BUY_NOW: { label: "Buy now", tone: "ok" }, WAIT: { label: "Wait", tone: "info" },
+    LOCK_PRICE: { label: "Lock price", tone: "violet" }, BUY_BULK: { label: "Buy bulk", tone: "warn" },
+    USE_ALTERNATIVE: { label: "Use alternative", tone: "warn" }, SOURCE_LOCALLY: { label: "Source locally", tone: "ok" }
+  };
+  proto._priceSeries = function (productId, changePct, points) {
+    const n = Math.max(2, points || 30), chg = U.num(changePct) / 100, out = [];
+    for (let i = 0; i < n; i++) {
+      const t = i / (n - 1);
+      const base = 100 * (1 + chg * t);
+      const wiggle = Math.sin(productId * 7 + i * 1.7) * Math.abs(chg) * 0.22 + Math.sin(productId * 3 + i * 0.9) * 0.004;
+      out.push(U.rnd(base * (1 + wiggle), 2));
+    }
+    return out;
+  };
+
+  proto.listMarketSignals = function () {
+    return this.t("market_signals").slice().sort((a, b) => a.product_id - b.product_id).map((m) => {
+      const p = this.product(m.product_id) || {};
+      return Object.assign({}, m, { product_name: p.name, unit: p.unit, commerce_type: p.commerce_type });
+    });
+  };
+
+  proto.priceAdvice = function (productId, qty, requiredBy, channelId) {
+    const product = this.product(productId);
+    if (!product) throw new Error("Unknown product");
+    qty = qty === undefined || qty === null || qty === "" ? 1 : Number(qty);
+    if (!Number.isFinite(qty)) throw new Error("qty must be numeric");
+    if (!(qty > 0)) throw new Error("qty must be greater than zero");
+    const signal = this.t("market_signals").find((m) => Number(m.product_id) === Number(product.id)) || {};
+    const today = U.todayUTC();
+    const due = U.parseDate(requiredBy);
+    const daysAvail = due ? Math.round((due - today) / 86400000) : null;
+    let bulk = null;
+    const offerCands = this.t("offers").filter((o) => Number(o.product_id) === Number(product.id) && U.num(o.discount_min_qty) > qty && U.num(o.discount_min_qty) * 0.65 <= qty).map((o) => {
+      const s = this.supplierRow(o.supplier_id) || {};
+      return { o, s };
+    }).filter((x) => !x.s.banned).sort((a, b) => U.num(b.o.discount_pct) - U.num(a.o.discount_pct));
+    if (offerCands.length) {
+      const f = offerCands[0];
+      bulk = { supplier: f.s.name, discount_pct: U.num(f.o.discount_pct), min_qty: U.num(f.o.discount_min_qty), offer_id: f.o.id };
+    }
+    const lat = 53.4808, lon = -2.2426;
+    const minQ = U.num((this.policyMap() || {}).default_min_quality, 0.8);
+    const cands = this.candidateSet(product, qty, requiredBy || null, lat, lon, minQ, true, null);
+    const feasible = cands.filter((c) => !c.excluded_reason);
+    const own = feasible.filter((c) => Number(c.product_id) === Number(product.id));
+    const other = feasible.filter((c) => Number(c.product_id) !== Number(product.id) && ["COMPATIBLE", "APPROVED_SUBSTITUTE"].includes(c.match_level) && c.source === "supplier");
+    let alt = null, local = null;
+    if (own.length) {
+      const bestOwn = own.slice().sort((a, b) => a.landed.total - b.landed.total)[0];
+      if (other.length && bestOwn.landed.total > 0) {
+        const bestAlt = other.slice().sort((a, b) => a.landed.total - b.landed.total)[0];
+        const saving = 1 - bestAlt.landed.total / bestOwn.landed.total;
+        if (saving >= 0.015) alt = { name: bestAlt.product.name, supplier: bestAlt.supplier.name, saving_pct: U.rnd(saving, 3), total: bestAlt.landed.total };
+      }
+      const near = own.filter((c) => U.num(c.distance_km, 999) <= 25);
+      if (near.length && U.num(bestOwn.distance_km) > 40) {
+        const nb = near.slice().sort((a, b) => a.landed.total - b.landed.total)[0];
+        const premium = bestOwn.landed.total ? nb.landed.total / bestOwn.landed.total - 1 : 1;
+        if (premium <= 0.04) local = { supplier: nb.supplier.name, distance_km: nb.distance_km, premium_pct: U.rnd(Math.max(0, premium), 3) };
+      }
+    }
+    const change30 = U.num(signal.change_30d), change90 = U.num(signal.change_90d), forecast = U.num(signal.forecast_30d);
+    const vol = U.num(signal.volatility, 0.08), conf = U.num(signal.confidence, 0.7), liquidity = signal.liquidity || "medium";
+    const name = product.name || "Item";
+    const reasons = []; let advice;
+    if (daysAvail !== null && daysAvail !== undefined && daysAvail <= 2) {
+      advice = "BUY_NOW";
+      reasons.push("You need it in " + Math.max(0, daysAvail) + " day(s) — there is no time to wait for a better price.");
+      reasons.push("The market moved " + (change30 >= 0 ? "+" : "") + change30.toFixed(1) + "% over 30 days; securing supply now protects the schedule.");
+      reasons.push("Liquidity is " + liquidity + " — confirm stock before ordering.");
+    } else if (bulk) {
+      advice = "BUY_BULK";
+      reasons.push("Add " + Math.max(0, bulk.min_qty - qty).toFixed(0) + " more to reach the " + (bulk.discount_pct * 100).toFixed(1) + "% volume discount from " + bulk.supplier + ".");
+      reasons.push("The price break starts at " + bulk.min_qty + " units — you are at " + qty + "; the bulk unit price beats today's price.");
+      reasons.push("30-day trend " + (change30 >= 0 ? "+" : "") + change30.toFixed(1) + "% — buying through the break also removes future price exposure.");
+    } else if (change30 >= 4.0 || forecast >= 3.0) {
+      advice = "LOCK_PRICE";
+      reasons.push("Prices are up " + change30.toFixed(1) + "% in 30 days and forecast " + (forecast >= 0 ? "+" : "") + forecast.toFixed(1) + "% over the next 30.");
+      reasons.push("Volatility " + Math.round(vol * 100) + "% — a fixed-rate order or 90-day price lock caps exposure.");
+      reasons.push("Model confidence " + Math.round(conf * 100) + "% · liquidity " + liquidity + ".");
+    } else if (change30 > 1.0) {
+      advice = "BUY_NOW";
+      reasons.push("Prices are drifting up " + change30.toFixed(1) + "% over 30 days (" + (change90 >= 0 ? "+" : "") + change90.toFixed(1) + "% over 90).");
+      reasons.push("Waiting is unlikely to improve the unit price.");
+      reasons.push("Model confidence " + Math.round(conf * 100) + "%.");
+    } else if (change30 <= -2.0 && vol <= 0.18) {
+      advice = "WAIT";
+      reasons.push("Prices are down " + change30.toFixed(1) + "% over 30 days — the trend is easing.");
+      reasons.push("Volatility " + Math.round(vol * 100) + "% is moderate; suppliers are competing on price.");
+      reasons.push("No immediate deadline — re-quote in 5–7 days before committing.");
+    } else if (vol > 0.18) {
+      advice = "LOCK_PRICE";
+      reasons.push("High volatility (" + Math.round(vol * 100) + "%) makes the next 30 days unpredictable.");
+      reasons.push("30-day move " + change30.toFixed(1) + "%; a fixed price or forward buy de-risks the order.");
+      reasons.push("Forecast " + forecast.toFixed(1) + "% over 30 days at " + Math.round(conf * 100) + "% confidence.");
+    } else if (alt && U.num(alt.saving_pct) >= 0.015) {
+      advice = "USE_ALTERNATIVE";
+      reasons.push(alt.name + " is " + (U.num(alt.saving_pct) * 100).toFixed(1) + "% cheaper all-in.");
+      reasons.push("It is a compatible substitute from " + alt.supplier + " — qualify it before awarding.");
+      reasons.push("The current product moved " + change30.toFixed(1) + "% over 30 days.");
+    } else if (local && U.num(local.premium_pct, 1) <= 0.04) {
+      advice = "SOURCE_LOCALLY";
+      reasons.push(local.supplier + " is " + U.num(local.distance_km).toFixed(0) + " km away with only a " + (U.num(local.premium_pct) * 100).toFixed(1) + "% landed-cost premium.");
+      reasons.push("Local sourcing shortens lead time, lowers disruption risk and cuts delivery emissions.");
+      reasons.push("30-day market trend " + change30.toFixed(1) + "%.");
+    } else {
+      advice = "BUY_NOW";
+      reasons.push("Prices are stable (" + change30.toFixed(1) + "% over 30 days, forecast " + forecast.toFixed(1) + "%).");
+      reasons.push("Volatility " + Math.round(vol * 100) + "% — there is no advantage in waiting.");
+      reasons.push("Model confidence " + Math.round(conf * 100) + "%.");
+    }
+    const meta = ADVICE_META[advice];
+    return {
+      advice, label: meta.label, tone: meta.tone, headline: name + ": " + meta.label.toLowerCase(), reasons,
+      change_30d: change30, change_90d: change90, forecast_30d: forecast, volatility: vol, confidence: conf, liquidity,
+      series: this._priceSeries(Number(product.id) || 0, change30 || forecast), window_days: 30, qty, days_available: daysAvail,
+      bulk, alt, local, product_id: product.id, product_name: name, unit: product.unit,
+      commerce_type: product.commerce_type || "materials", signal_note: signal.note || null,
+      price_index: U.num(signal.price_index, 100), generated_at: U.nowISO()
+    };
+  };
+
   /* ---------------- workers ---------------- */
   proto.bookWorker = function (workerId, body) {
     body = body || {};
@@ -466,6 +593,11 @@
     if (u[0] === "labour-bookings") return { ok: true, data: this.listLabourBookings() };
     if (u[0] === "delivery-services") return { ok: true, data: this.listDeliveryServices() };
     if (u[0] === "commerce" && u[1] === "summary") return { ok: true, data: this.commerceSummary() };
+    if (u[0] === "market" && u[1] === "signals") return { ok: true, data: this.listMarketSignals() };
+    if (u[0] === "market" && u[1] === "advice") {
+      if (q.product_id === undefined) throw new Error("product_id is required");
+      return { ok: true, data: this.priceAdvice(Number(q.product_id), q.qty === undefined ? 1 : Number(q.qty), q.required_by || null, q.channel_id ? Number(q.channel_id) : null) };
+    }
     if (u[0] === "fulfilment" && u[1] === "options") {
       if (q.product_id === undefined) throw new Error("product_id is required");
       return { ok: true, data: this.fulfilmentOptions(Number(q.product_id), Number(q.qty || 1), q.channel_id ? Number(q.channel_id) : null, q.required_by || null, q.lat, q.lon) };

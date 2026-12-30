@@ -3,7 +3,7 @@
   "use strict";
   const ASCM = window.ASCM;
   const { esc, num, gbp, gbp0, gbp2, pct, titleCase, fmtDate, dueIn, timeAgo } = ASCM.fmt;
-  const { icon, pill, progress, scoreRing, empty } = ASCM;
+  const { icon, pill, progress, scoreRing, empty, sparkline } = ASCM;
   const { head, sPill, kpi, avatar } = ASCM.ui;
   const apiGet = ASCM.api.get, apiPost = ASCM.api.post;
   const Views = (window.Views = window.Views || {});
@@ -76,6 +76,23 @@
         html += '<div class="mt-12"><div class="row wrap gap-6" style="justify-content:space-between"><div class="eyebrow" style="margin:0">' + icon("award") + "Best way to fulfil · " + esc(side.product.name) + " × " + num(side.qty) + " " + esc(side.product.unit) + (side.channel ? " on " + esc(side.channel.name) : "") + '</div><span class="pill cyan">' + side.eligible_count + " eligible option" + (side.eligible_count === 1 ? "" : "s") + "</span></div>";
         if (rec) {
           html += optionRow(rec, true);
+          const adv = side.advice;
+          if (adv) {
+            const tone = adv.tone || "info";
+            const color = tone === "ok" ? "#34d399" : tone === "warn" ? "#fbbf24" : tone === "violet" ? "#a78bfa" : "#22d3ee";
+            const pctTxt = (v) => (Number(v) >= 0 ? "+" : "") + num(v, 1) + "%";
+            html += '<div class="card tight mt-12" style="border-color:rgba(139,92,246,.3)">' +
+              '<div class="row top" style="justify-content:space-between;gap:10px"><div class="grow">' +
+              '<div class="eyebrow violet" style="margin-bottom:2px">' + icon("trend") + "Market intelligence · 30-day trend</div>" +
+              '<div class="row wrap gap-6 mt-4"><b style="font-size:15px">' + esc(adv.label) + "</b>" +
+              pill(pctTxt(adv.change_30d) + " 30d", Number(adv.change_30d) > 1 ? "warn" : Number(adv.change_30d) < -1 ? "ok" : "", false) +
+              pill("Forecast " + pctTxt(adv.forecast_30d), "outline", false) +
+              pill("Vol " + Math.round((adv.volatility || 0) * 100) + "%", "outline", false) + "</div>" +
+              '<div class="xs muted mt-4">' + esc(adv.headline) + (adv.signal_note ? " · " + esc(adv.signal_note) : "") + "</div></div>" +
+              '<div style="width:110px;flex:none">' + sparkline((adv.series || []).slice(-30), { color }) +
+              '<div class="xs muted right">90d ' + pctTxt(adv.change_90d) + " · " + Math.round((adv.confidence || 0) * 100) + "% conf.</div></div></div>" +
+              '<ul class="why mt-8">' + (adv.reasons || []).map((r) => "<li>" + esc(r) + "</li>").join("") + "</ul></div>";
+          }
           const rest = side.options.filter((o) => o !== rec);
           if (rest.length) html += '<div class="section-title" style="margin-top:14px">All options compared</div>' + rest.map((o) => optionRow(o, false)).join("");
         } else html += empty("No eligible fulfilment option for this quantity — try a smaller quantity or another product.", "alert");

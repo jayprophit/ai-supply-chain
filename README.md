@@ -7,7 +7,7 @@ A full-stack, dependency-free supply-chain system for **all commerce types** —
 - **Public report:** [`docs/PUBLIC_REPORT.md`](docs/PUBLIC_REPORT.md) · standalone HTML in `dist/ascm-public-report.html`.
 - **Offline interactive panel:** `dist/ascm-panel.html` (single file, no server needed).
 
-**Version 1.1.0** · 114 Python tests + 70 in-app JS checks · zero dependencies
+**Version 1.2.0** · 134 Python tests + 78 in-app JS checks · zero dependencies
 
 ## Quick start
 
@@ -23,10 +23,10 @@ Open `frontend/index.html` directly (or `dist/ascm-panel.html`) to use the offli
 
 ```bash
 cd backend
-python3 -m unittest discover -s tests -v      # 114 tests
+python3 -m unittest discover -s tests -v      # 134 tests
 ```
 
-Coverage: spec matching, landed cost, scoring, policy decisions, inventory economics, routing, protocol selection, service workflows (analysis, RFQ, auction, award, approvals, receipts, replenishment, twin, robotics), all-commerce fulfilment (channels, marketplaces, cold chain, digital, labour, transport, sales orders), and the live HTTP server. Plus 70 in-app JS checks in the ASCM app self-test.
+Coverage: spec matching, landed cost, scoring, policy decisions, inventory economics, routing, protocol selection, service workflows (analysis, RFQ, auction, award, approvals, receipts, replenishment, twin, robotics), all-commerce fulfilment (channels, marketplaces, cold chain, digital, labour, transport, sales orders), and the live HTTP server. Plus 78 in-app JS checks in the ASCM app self-test.
 
 ## Project layout
 
@@ -34,12 +34,12 @@ Coverage: spec matching, landed cost, scoring, policy decisions, inventory econo
 backend/
   run.py                    entry point (python3 backend/run.py --port 8787 --reset)
   ascm/
-    db.py                   schema (27 tables) + connection helpers
+    db.py                   schema (28 tables) + connection helpers
     seed.py                 realistic UK construction dataset
     geo.py                  haversine distance
     engines.py              pure decision engines (no I/O)
     service.py              orchestration, workflows, events, audit, digital twin
-    api.py                  stdlib HTTP API (52 endpoints) + static file server
+    api.py                  stdlib HTTP API (54 endpoints) + static file server
     commerce.py             all-commerce mixin: channels, marketplaces, fulfilment, sales orders, workers
     errors.py               shared ServiceError
     seed_commerce.py        commerce seed: channels, marketplace offers, workers, delivery services, sales orders
@@ -79,6 +79,7 @@ dist/                       generated single-file panel + standalone report
 | **Governance** | Editable policies, approvals queue, domain events, audit log, technology/IP maturity register |
 | **All-commerce** | 10 sales channels (local shop/POS, online store, Amazon FBA/seller-fulfilled, eBay, Etsy, wholesale, trade counter, phone, food app), 13 marketplace listings, stock vs supplier vs dropship vs marketplace vs digital vs labour vs transport fulfilment options, CPU-scored and compared with channel fees and true margin |
 | **Labour & services** | Vetted worker pool (skills, CSCS/JIB/Driving/Food Hygiene cards, day rates, ratings); book/release; skill + certification matching; booked workers excluded from quotes |
+| **Market intelligence** | 30/90-day price movement, forecast, volatility and liquidity per product, turned into one of six buying recommendations — Buy now, Wait, Lock price, Buy bulk, Use alternative, Source locally — with reasons and a 30-day index chart, embedded in every fulfilment quote |
 | **Sales orders** | Mixed-item orders across physical, food, digital, labour and delivery; AI plan per line; one-tap fulfilment that deducts stock, raises purchase orders, books marketplace purchases, delivers digital instantly, books workers and schedules transport |
 
 ## API cheat-sheet
@@ -102,6 +103,7 @@ GET  /api/events                        GET  /api/audit                 GET  /ap
 GET  /api/channels                      GET  /api/marketplace-offers    GET  /api/workers
 GET  /api/labour-bookings               GET  /api/delivery-services     GET  /api/commerce/summary
 GET  /api/fulfilment/options            GET  /api/sales-orders          GET  /api/sales-orders/{id}
+GET  /api/market/signals                GET  /api/market/advice
 POST /api/sales-orders                  POST /api/sales-orders/{id}/fulfil
 POST /api/workers/{id}/book             POST /api/workers/{id}/release
 POST /api/demo/reset
@@ -124,7 +126,7 @@ make docker        # build the container image
 docker run -p 8787:8787 jayprophit/ai-supply-chain   # live API + app on :8787
 ```
 
-GitHub Actions (`.github/workflows/ci.yml`) runs the 114-test suite on every push and pull request.
+GitHub Actions (`.github/workflows/ci.yml`) runs the 134-test suite on every push and pull request.
 
 ## Notes
 

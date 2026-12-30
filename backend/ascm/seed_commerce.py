@@ -139,18 +139,18 @@ COMMERCE_PRODUCTS = [
 
 
 def _offer(supplier_id, product_id, unit_price, stock_qty, lead_time_days, delivery_cost, delivery_days,
-           quality_score, cold_chain=0, tax_rate=0.2):
+           quality_score, cold_chain=0, tax_rate=0.2, discount_pct=0.0, discount_min_qty=0.0):
     return dict(supplier_id=supplier_id, product_id=product_id, unit_price=unit_price, currency="GBP",
                 stock_qty=stock_qty, min_order_qty=1, lead_time_days=lead_time_days, delivery_cost=delivery_cost,
                 delivery_days=delivery_days, tax_rate=tax_rate, duty_rate=0.0, insurance_rate=0.004,
-                handling_fee=0.0, discount_pct=0.0, discount_min_qty=0, quality_score=quality_score,
+                handling_fee=0.0, discount_pct=discount_pct, discount_min_qty=discount_min_qty, quality_score=quality_score,
                 delivery_available=1, cold_chain=cold_chain, valid_until=_day(120))
 
 
 COMMERCE_OFFERS = [
     # ToolMart Trade & Retail (local shop / trade counter)
     _offer(11, 2001, 119.00, 40, 1, 5.0, 1, 0.90),
-    _offer(11, 2002, 8.50, 300, 1, 3.0, 1, 0.88),
+    _offer(11, 2002, 8.50, 300, 1, 3.0, 1, 0.88, discount_pct=0.08, discount_min_qty=40),
     _offer(11, 2003, 6.90, 250, 1, 3.0, 1, 0.89),
     _offer(11, 2004, 18.00, 120, 1, 4.0, 1, 0.87),
     _offer(11, 2007, 10.40, 80, 2, 5.0, 1, 0.85, cold_chain=0),   # excluded: cold-chain required
@@ -266,6 +266,53 @@ DELIVERY_SERVICES = [
 ]
 
 
+# 30-day % price change, 90-day % change, 30-day forecast %, volatility, confidence, liquidity, note
+MARKET_SIGNALS = [
+    # construction materials
+    (1001, 6.5, 12.8, 4.2, 0.12, 0.82, "medium", "Section prices rising on mill increases."),
+    (1011, 6.8, 13.1, 4.4, 0.12, 0.80, "medium", "Heavier sections tracking the same mill increases."),
+    (1010, 5.9, 11.4, 3.8, 0.11, 0.80, "medium", "Reinforcement prices firm on scrap costs."),
+    (1013, 6.1, 11.7, 3.9, 0.11, 0.80, "medium", "Reinforcement prices firm on scrap costs."),
+    (1002, -1.2, -2.6, -0.8, 0.06, 0.78, "high", "Cement broadly flat — slower seasonal demand."),
+    (1015, -1.0, -2.2, -0.6, 0.06, 0.78, "high", "Cement broadly flat — slower seasonal demand."),
+    (1003, 1.8, 4.1, 1.2, 0.09, 0.72, "high", "Timber edging higher after import cost rises."),
+    (1014, 2.1, 4.6, 1.4, 0.09, 0.72, "high", "Graded timber edging higher."),
+    (1004, -3.2, -5.5, -2.4, 0.07, 0.70, "high", "Panel prices easing as capacity returns."),
+    (1005, 4.6, 9.8, 3.1, 0.20, 0.76, "medium", "Copper price swings are driving cable volatility."),
+    (1006, -1.4, -3.1, -0.8, 0.05, 0.70, "high", "LED pricing continuing gradual deflation."),
+    (1016, -1.2, -2.9, -0.7, 0.05, 0.70, "high", "LED pricing continuing gradual deflation."),
+    (1007, 0.6, 1.2, 0.4, 0.04, 0.80, "high", "Fixings stable."),
+    (1008, -0.8, -1.5, -0.5, 0.05, 0.74, "high", "Plumbing plastics softening."),
+    (1009, -5.5, -11.2, -3.6, 0.17, 0.74, "medium", "Solar module oversupply — prices falling."),
+    # retail
+    (2001, -2.1, -4.8, -1.3, 0.09, 0.72, "high", "Power tools discounted ahead of new models."),
+    (2002, 0.4, 0.9, 0.2, 0.03, 0.80, "high", "Workwear prices stable."),
+    (2003, -0.5, -1.1, -0.3, 0.04, 0.76, "high", "PPE stable to slightly softer."),
+    (2004, -1.0, -2.2, -0.6, 0.06, 0.72, "high", "Accessories easing."),
+    (2021, -1.6, -3.4, -0.9, 0.08, 0.70, "medium", "Marketplace competition pushing knee-pad prices down."),
+    # food
+    (2005, 1.4, 3.0, 1.0, 0.08, 0.66, "medium", "Catering input costs creeping up."),
+    (2006, 5.8, 12.4, 4.1, 0.19, 0.78, "medium", "Coffee futures spiking on poor harvests."),
+    (2007, 2.4, 5.6, 1.7, 0.07, 0.72, "high", "Dairy prices rising seasonally."),
+    (2008, 1.6, 3.8, 1.1, 0.09, 0.66, "medium", "Seasonal fruit costs rising."),
+    # digital
+    (2009, 0.0, 0.0, 0.0, 0.01, 0.92, "high", "Vendor list price fixed for the year."),
+    (2010, 0.0, 0.0, 0.0, 0.01, 0.92, "high", "Fixed list price."),
+    (2011, -2.5, -5.0, -1.5, 0.06, 0.68, "medium", "More sellers listing comparable CAD packs."),
+    # labour & trades (day rates)
+    (2012, 2.2, 4.8, 1.6, 0.05, 0.74, "medium", "Labour rates rising with site demand."),
+    (2013, 3.2, 7.4, 2.2, 0.06, 0.76, "medium", "Bricklayer day rates climbing."),
+    (2014, 2.8, 6.1, 1.9, 0.06, 0.74, "medium", "Electrician rates firm."),
+    (2015, 1.4, 3.2, 0.9, 0.05, 0.72, "medium", "Driver pay tracking fuel and demand."),
+    (2016, 1.0, 2.4, 0.7, 0.05, 0.70, "medium", "Chef day rates steady."),
+    (2017, 0.8, 1.9, 0.5, 0.04, 0.72, "medium", "Cleaning rates steady."),
+    # transport & delivery services
+    (2018, 2.0, 4.4, 1.4, 0.07, 0.70, "medium", "Fuel costs lifting courier rates."),
+    (2019, 1.5, 3.6, 1.0, 0.06, 0.70, "medium", "Pallet capacity tightening."),
+    (2020, 3.6, 7.8, 2.4, 0.08, 0.72, "medium", "Fuel and refrigeration costs climbing."),
+]
+
+
 def seed_commerce(conn):
     for row in COMMERCE_SUPPLIERS:
         insert(conn, "suppliers", row)
@@ -283,6 +330,10 @@ def seed_commerce(conn):
         insert(conn, "workers", row)
     for row in DELIVERY_SERVICES:
         insert(conn, "delivery_services", row)
+    for pid, c30, c90, f30, vol, conf, liq, note in MARKET_SIGNALS:
+        insert(conn, "market_signals", dict(product_id=pid, price_index=round(100 * (1 + c30 / 100.0), 2),
+                                            change_30d=c30, change_90d=c90, forecast_30d=f30, volatility=vol,
+                                            confidence=conf, liquidity=liq, note=note))
 
     year = engines.now_dt().year
     # ---- seeded sales order 1: food account, awaiting fulfilment --------------

@@ -116,6 +116,16 @@ class Api:
                 return 200, {"ok": True, "data": svc.list_delivery_services()}
             if seg == ["commerce", "summary"]:
                 return 200, {"ok": True, "data": svc.commerce_summary()}
+            if seg == ["market", "signals"]:
+                return 200, {"ok": True, "data": svc.list_market_signals()}
+            if seg == ["market", "advice"]:
+                if "product_id" not in query:
+                    raise ServiceError("product_id is required", 422)
+                data = svc.price_advice(
+                    self._int(query["product_id"], "product_id"), query.get("qty", 1),
+                    required_by=query.get("required_by") or None, channel_id=query.get("channel_id"),
+                    lat=query.get("lat"), lon=query.get("lon"))
+                return 200, {"ok": True, "data": data}
             if seg == ["fulfilment", "options"]:
                 if "product_id" not in query:
                     raise ServiceError("product_id is required", 422)

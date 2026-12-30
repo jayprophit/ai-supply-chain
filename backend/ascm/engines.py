@@ -535,6 +535,107 @@ def score_fulfilment_options(options: list[dict], days_available: int | None = N
 
 
 # --------------------------------------------------------------------------- #
+# 6c. Market price intelligence & buying advice
+# --------------------------------------------------------------------------- #
+
+ADVICE_META = {
+    "BUY_NOW": {"label": "Buy now", "tone": "ok"},
+    "WAIT": {"label": "Wait", "tone": "info"},
+    "LOCK_PRICE": {"label": "Lock price", "tone": "violet"},
+    "BUY_BULK": {"label": "Buy bulk", "tone": "warn"},
+    "USE_ALTERNATIVE": {"label": "Use alternative", "tone": "warn"},
+    "SOURCE_LOCALLY": {"label": "Source locally", "tone": "ok"},
+}
+
+
+def price_series(product_id: int, change_pct: float, points: int = 30) -> list[float]:
+    """Deterministic synthetic price index series (100 = start of window)."""
+    n = max(2, int(points))
+    out = []
+    chg = float(change_pct) / 100.0
+    for i in range(n):
+        t = i / (n - 1)
+        base = 100.0 * (1.0 + chg * t)
+        wiggle = math.sin(product_id * 7 + i * 1.7) * abs(chg) * 0.22 + math.sin(product_id * 3 + i * 0.9) * 0.004
+        out.append(round(base * (1.0 + wiggle), 2))
+    return out
+
+
+def price_advice(product: dict, signal: dict, days_available: int | None = None, qty: float = 1.0,
+                 bulk: dict | None = None, alt: dict | None = None, local: dict | None = None) -> dict:
+    """Turn market signals + live sourcing facts into a concrete buying recommendation."""
+    name = product.get("name", "Item")
+    change30 = float(signal.get("change_30d") or 0)
+    change90 = float(signal.get("change_90d") or 0)
+    forecast = float(signal.get("forecast_30d") or 0)
+    vol = float(signal.get("volatility") or 0.08)
+    conf = float(signal.get("confidence") or 0.7)
+    liquidity = signal.get("liquidity") or "medium"
+    reasons: list[str] = []
+
+    if days_available is not None and days_available <= 2:
+        advice = "BUY_NOW"
+        reasons.append(f"You need it in {max(0, days_available)} day(s) — there is no time to wait for a better price.")
+        reasons.append(f"The market moved {change30:+.1f}% over 30 days; securing supply now protects the schedule.")
+        reasons.append(f"Liquidity is {liquidity} — confirm stock before ordering.")
+    elif bulk:
+        advice = "BUY_BULK"
+        min_qty = float(bulk.get("min_qty") or 0)
+        disc = float(bulk.get("discount_pct") or 0)
+        supplier = bulk.get("supplier", "the supplier")
+        reasons.append(f"Add {max(0.0, min_qty - qty):.0f} more to reach the {disc * 100:.1f}% volume discount from {supplier}.")
+        reasons.append(f"The price break starts at {min_qty:g} units — you are at {qty:g}; the bulk unit price beats today's price.")
+        reasons.append(f"30-day trend {change30:+.1f}% — buying through the break also removes future price exposure.")
+    elif change30 >= 4.0 or forecast >= 3.0:
+        advice = "LOCK_PRICE"
+        reasons.append(f"Prices are up {change30:+.1f}% in 30 days and forecast {forecast:+.1f}% over the next 30.")
+        reasons.append(f"Volatility {vol * 100:.0f}% — a fixed-rate order or 90-day price lock caps exposure.")
+        reasons.append(f"Model confidence {conf * 100:.0f}% · liquidity {liquidity}.")
+    elif change30 > 1.0:
+        advice = "BUY_NOW"
+        reasons.append(f"Prices are drifting up {change30:+.1f}% over 30 days ({change90:+.1f}% over 90).")
+        reasons.append("Waiting is unlikely to improve the unit price.")
+        reasons.append(f"Model confidence {conf * 100:.0f}%.")
+    elif change30 <= -2.0 and vol <= 0.18:
+        advice = "WAIT"
+        reasons.append(f"Prices are down {change30:+.1f}% over 30 days — the trend is easing.")
+        reasons.append(f"Volatility {vol * 100:.0f}% is moderate; suppliers are competing on price.")
+        reasons.append("No immediate deadline — re-quote in 5–7 days before committing.")
+    elif vol > 0.18:
+        advice = "LOCK_PRICE"
+        reasons.append(f"High volatility ({vol * 100:.0f}%) makes the next 30 days unpredictable.")
+        reasons.append(f"30-day move {change30:+.1f}%; a fixed price or forward buy de-risks the order.")
+        reasons.append(f"Forecast {forecast:+.1f}% over 30 days at {conf * 100:.0f}% confidence.")
+    elif alt and float(alt.get("saving_pct") or 0) >= 0.015:
+        advice = "USE_ALTERNATIVE"
+        reasons.append(f"{alt.get('name', 'A compatible alternative')} is {float(alt.get('saving_pct') or 0) * 100:.1f}% cheaper all-in.")
+        reasons.append(f"It is a compatible substitute from {alt.get('supplier', 'the alternative supplier')} — qualify it before awarding.")
+        reasons.append(f"The current product moved {change30:+.1f}% over 30 days.")
+    elif local and float(local.get("premium_pct", 1)) <= 0.04:
+        advice = "SOURCE_LOCALLY"
+        reasons.append(f"{local.get('supplier')} is {float(local.get('distance_km') or 0):.0f} km away with only a {float(local.get('premium_pct') or 0) * 100:.1f}% landed-cost premium.")
+        reasons.append("Local sourcing shortens lead time, lowers disruption risk and cuts delivery emissions.")
+        reasons.append(f"30-day market trend {change30:+.1f}%.")
+    else:
+        advice = "BUY_NOW"
+        reasons.append(f"Prices are stable ({change30:+.1f}% over 30 days, forecast {forecast:+.1f}%).")
+        reasons.append(f"Volatility {vol * 100:.0f}% — there is no advantage in waiting.")
+        reasons.append(f"Model confidence {conf * 100:.0f}%.")
+
+    meta = ADVICE_META[advice]
+    return {
+        "advice": advice, "label": meta["label"], "tone": meta["tone"],
+        "headline": f"{name}: {meta['label'].lower()}",
+        "reasons": reasons,
+        "change_30d": change30, "change_90d": change90, "forecast_30d": forecast,
+        "volatility": vol, "confidence": conf, "liquidity": liquidity,
+        "series": price_series(int(product.get("id") or 0), change30 if change30 else forecast),
+        "window_days": 30, "qty": qty, "days_available": days_available,
+        "bulk": bulk, "alt": alt, "local": local,
+    }
+
+
+# --------------------------------------------------------------------------- #
 # 7. Adaptive communications selection
 # --------------------------------------------------------------------------- #
 
