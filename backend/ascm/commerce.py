@@ -1497,7 +1497,9 @@ class CommerceMixin:
             self.conn.rollback()
             raise
         self._event("ReservationReleased", "inventory", r["product_id"], f"{r['code']} released ({r['qty']:g}).", "info")
-        return {"ok": True, "reservation": q1(self.conn, "SELECT * FROM reservations WHERE id=?", (res_id,))}
+        batch_row = q1(self.conn, "SELECT inventory_id FROM stock_batches WHERE id=?", (r["batch_id"],))
+        adjustments = self._reconcile_overlaps(batch_row["inventory_id"]) if batch_row else []
+        return {"ok": True, "reservation": q1(self.conn, "SELECT * FROM reservations WHERE id=?", (res_id,)), "overlap_adjustments": adjustments}
 
     # ------------------------------------------------------------------ #
     # WP004-B: inventory commitment accounting (warehouse holds vs lot reservations)
@@ -1567,6 +1569,62 @@ class CommerceMixin:
         return {"items": rows, "totals": totals, "generated_at": engines.now_iso(),
                 "model": "warehouse holds and lot reservations are separate commitments; verified_overlap records explicit overlap relationships so the same commitment is never counted twice."}
 
+    def _reconcile_overlaps(self, inventory_id):
+        """Trim/release active overlaps so verified overlap never exceeds current hold or lot reservations."""
+        self.conn.commit()
+        self.conn.execute("BEGIN IMMEDIATE")
+        adjustments = []
+        try:
+            inv_row = self.conn.execute("SELECT * FROM inventory WHERE id=?", (inventory_id,)).fetchone()
+            if not inv_row:
+                self.conn.commit()
+                return []
+            hold = float(inv_row["reserved"] or 0)
+            batch_res = {r["id"]: float(r["reserved"] or 0) for r in self.conn.execute("SELECT id, reserved FROM stock_batches WHERE inventory_id=?", (inventory_id,)).fetchall()}
+            rows = [dict(r) for r in self.conn.execute("SELECT * FROM commitment_overlaps WHERE inventory_id=? AND status='active' ORDER BY id DESC", (inventory_id,)).fetchall()]
+            used = 0.0
+            per_batch = {}
+            for o in rows:  # newest trimmed first
+                b_res = batch_res.get(o["batch_id"], 0.0)
+                b_used = per_batch.get(o["batch_id"], 0.0)
+                allowed = max(0.0, min(o["qty"], hold - used, b_res - b_used))
+                if allowed < o["qty"] - 1e-9:
+                    adjustments.append({"overlap_id": o["id"], "code": o["code"], "from": o["qty"], "to": round(allowed, 4)})
+                    if allowed <= 1e-9:
+                        self.conn.execute("UPDATE commitment_overlaps SET status='released', released_at=? WHERE id=?", (engines.now_iso(), o["id"]))
+                    else:
+                        self.conn.execute("UPDATE commitment_overlaps SET qty=? WHERE id=?", (round(allowed, 4), o["id"]))
+                used += allowed
+                per_batch[o["batch_id"]] = b_used + allowed
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        for a in adjustments:
+            self._event("CommitmentOverlapAdjusted", "inventory", inventory_id,
+                        f"{a['code']} reconciled — verified overlap {a['from']:g} → {a['to']:g} after commitment change.", "warning")
+            self._audit("warehouse", "commitment.overlap.adjust", "inventory", inventory_id, f"{a['code']} {a['from']:g}->{a['to']:g}")
+        return adjustments
+
+    def set_warehouse_hold(self, inventory_id, body):
+        body = body or {}
+        inv = q1(self.conn, "SELECT * FROM inventory WHERE id=?", (int(inventory_id),))
+        if not inv:
+            raise ServiceError("Unknown inventory item", 404)
+        try:
+            qty = float(body.get("qty"))
+        except (TypeError, ValueError):
+            raise ServiceError("qty is required", 422)
+        if qty < 0:
+            raise ServiceError("Hold qty cannot be negative", 422)
+        execute(self.conn, "UPDATE inventory SET reserved=?, updated_at=? WHERE id=?", (round(qty, 4), engines.now_iso(), inventory_id))
+        adjustments = self._reconcile_overlaps(inventory_id)
+        self._event("WarehouseHoldSet", "inventory", inventory_id, f"Warehouse hold set to {qty:g} (was {float(inv['reserved'] or 0):g}).", "info")
+        self._audit("warehouse", "hold.set", "inventory", inventory_id, f"{qty:g}")
+        rep = self.inventory_commitments(inventory_id)
+        rep["overlap_adjustments"] = adjustments
+        return {"ok": True, "report": rep}
+
     def add_commitment_overlap(self, body):
         body = body or {}
         try:
@@ -1581,18 +1639,38 @@ class CommerceMixin:
             raise ServiceError("Batch does not belong to that inventory item", 422)
         if qty <= 0:
             raise ServiceError("qty must be greater than zero", 422)
-        hold = float(inv["reserved"] or 0)
-        lot_res = float(batch["reserved"] or 0)
-        existing_batch = float(q1(self.conn, "SELECT COALESCE(SUM(qty),0) AS s FROM commitment_overlaps WHERE batch_id=? AND status='active'", (batch["id"],))["s"] or 0)
-        existing_inv = float(q1(self.conn, "SELECT COALESCE(SUM(qty),0) AS s FROM commitment_overlaps WHERE inventory_id=? AND status='active'", (inv["id"],))["s"] or 0)
-        if existing_batch + qty > lot_res + 1e-9:
-            return {"ok": False, "message": f"Verified overlap cannot exceed the batch's lot reservation ({lot_res:g}; already verified {existing_batch:g})"}
-        if existing_inv + qty > hold + 1e-9:
-            return {"ok": False, "message": f"Verified overlap cannot exceed the warehouse hold ({hold:g}; already verified {existing_inv:g})"}
-        code = self._next_doc("commitment_overlaps", "OVL")
-        oid = insert(self.conn, "commitment_overlaps", dict(code=code, inventory_id=inv["id"], batch_id=batch["id"],
-                                                            qty=round(qty, 4), note=(body.get("note") or "").strip() or None,
-                                                            status="active", created_at=engines.now_iso(), released_at=None))
+        idem = (str(body.get("idempotency_key") or "").strip() or None)
+        self.conn.commit()
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            if idem:
+                ex = self.conn.execute("SELECT * FROM commitment_overlaps WHERE idempotency_key=?", (idem,)).fetchone()
+                if ex:
+                    self.conn.commit()
+                    return {"ok": True, "idempotent_replay": True, "overlap": dict(ex), "report": None}
+            inv = dict(self.conn.execute("SELECT * FROM inventory WHERE id=?", (inv["id"],)).fetchone())
+            batch = dict(self.conn.execute("SELECT * FROM stock_batches WHERE id=?", (batch["id"],)).fetchone())
+            hold = float(inv["reserved"] or 0)
+            lot_res = float(batch["reserved"] or 0)
+            eb = float(self.conn.execute("SELECT COALESCE(SUM(qty),0) FROM commitment_overlaps WHERE batch_id=? AND status='active'", (batch["id"],)).fetchone()[0] or 0)
+            ei = float(self.conn.execute("SELECT COALESCE(SUM(qty),0) FROM commitment_overlaps WHERE inventory_id=? AND status='active'", (inv["id"],)).fetchone()[0] or 0)
+            if eb + qty > lot_res + 1e-9:
+                self.conn.rollback()
+                return {"ok": False, "message": f"Verified overlap cannot exceed the batch's lot reservation ({lot_res:g}; already verified {eb:g})"}
+            if ei + qty > hold + 1e-9:
+                self.conn.rollback()
+                return {"ok": False, "message": f"Verified overlap cannot exceed the warehouse hold ({hold:g}; already verified {ei:g})"}
+            code = self._next_doc("commitment_overlaps", "OVL")
+            cur = self.conn.execute("INSERT INTO commitment_overlaps (code, inventory_id, batch_id, qty, note, status, idempotency_key, created_at, released_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                                    (code, inv["id"], batch["id"], round(qty, 4), (body.get("note") or "").strip() or None, "active", idem, engines.now_iso(), None))
+            oid = cur.lastrowid
+            self.conn.commit()
+        except Exception:
+            try:
+                self.conn.rollback()
+            except Exception:
+                pass
+            raise
         self._event("CommitmentOverlapVerified", "inventory", inv["id"],
                     f"{code}: {qty:g} units of warehouse hold verified as overlapping lot {batch['lot_code']} reservation — counted once.", "info")
         self._audit("warehouse", "commitment.overlap", "inventory", inv["id"], f"{code} {qty:g}")
@@ -1609,6 +1687,146 @@ class CommerceMixin:
         self._event("CommitmentOverlapReleased", "inventory", o["inventory_id"], f"{o['code']} released ({o['qty']:g}) — overlap no longer counted.", "info")
         return {"ok": True, "overlap": q1(self.conn, "SELECT * FROM commitment_overlaps WHERE id=?", (oid,)),
                 "report": self.inventory_commitments(o["inventory_id"])}
+
+    # ------------------------------------------------------------------ #
+    # WP004-C: atomic multi-line dispatch, proof of dispatch & receipt reconciliation
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _hash_payload(obj):
+        import hashlib
+        return hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+    def dispatch_stock(self, body):
+        body = body or {}
+        lines = body.get("lines") or []
+        if not lines:
+            raise ServiceError("At least one dispatch line is required", 422)
+        dispatched_by = str(body.get("dispatched_by") or "warehouse").strip() or "warehouse"
+        reference = str(body.get("reference") or "").strip() or None
+        evidence_ref = str(body.get("evidence_ref") or "").strip() or None
+        strategy = str(body.get("strategy") or "fefo").lower()
+        if strategy not in engines.ALLOCATION_STRATEGIES:
+            raise ServiceError("strategy must be fefo, fifo or lifo", 422)
+        idem = (str(body.get("idempotency_key") or "").strip() or None)
+        if idem:
+            ex = q1(self.conn, "SELECT * FROM dispatch_proofs WHERE idempotency_key=?", (idem,))
+            if ex:
+                row = dict(ex); row["lines"] = engines.jloads(ex["lines"], [])
+                return {"ok": True, "idempotent_replay": True, "dispatch": row}
+        # Phase 1 — validate EVERY line and build the full allocation plan before any write.
+        errors, plan = [], []
+        for idx, ln in enumerate(lines):
+            try:
+                inv = q1(self.conn, "SELECT * FROM inventory WHERE id=?", (int(ln.get("inventory_id")),))
+                qty = float(ln.get("qty") or 0)
+            except (TypeError, ValueError):
+                errors.append({"line": idx + 1, "error": "inventory_id and qty are required"}); continue
+            if not inv:
+                errors.append({"line": idx + 1, "error": "unknown inventory item"}); continue
+            if ln.get("product_id") not in (None, "") and int(ln["product_id"]) != int(inv["product_id"]):
+                errors.append({"line": idx + 1, "error": "inventory item does not hold that product"}); continue
+            if qty <= 0:
+                errors.append({"line": idx + 1, "error": "qty must be greater than zero"}); continue
+            batches = q(self.conn, "SELECT * FROM stock_batches WHERE inventory_id=?", (inv["id"],))
+            if not batches:
+                free = float(inv["on_hand"] or 0) - float(inv["reserved"] or 0)
+                if qty > free + 1e-9:
+                    errors.append({"line": idx + 1, "error": f"insufficient uncommitted stock: free {free:g}, requested {qty:g}"}); continue
+                plan.append({"line": idx + 1, "inv": dict(inv), "qty": qty,
+                             "allocations": [{"batch_id": None, "lot_code": None, "qty": round(qty, 4), "expiry_date": None}],
+                             "product": self._product(inv["product_id"])})
+                continue
+            alloc = engines.allocate_batches(batches, qty, strategy)
+            if alloc["shortfall"] > 1e-6:
+                errors.append({"line": idx + 1, "error": f"insufficient eligible stock: allocated {alloc['allocated']:g}, shortfall {alloc['shortfall']:g}",
+                               "excluded": alloc["excluded"]}); continue
+            plan.append({"line": idx + 1, "inv": dict(inv), "qty": qty, "allocations": alloc["allocations"],
+                         "product": self._product(inv["product_id"])})
+        if errors:
+            return {"ok": False, "message": "Dispatch rejected as a whole — no stock was consumed", "errors": errors}
+        # Phase 2 — apply the whole plan atomically.
+        now = engines.now_iso()
+        dcode = self._next_doc("dispatch_proofs", "DSP")
+        saved_lines = []
+        self.conn.commit()
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            for p in plan:
+                inv = p["inv"]
+                for a in p["allocations"]:
+                    if a["batch_id"] is None:
+                        continue
+                    cur = self.conn.execute("UPDATE stock_batches SET qty = MAX(0, qty - ?) WHERE id=? AND status='available' AND qty >= ?", (a["qty"], a["batch_id"], a["qty"]))
+                    if cur.rowcount != 1:
+                        raise ServiceError(f"Line {p['line']}: batch {a['lot_code']} changed during dispatch — transaction aborted")
+                self.conn.execute("UPDATE inventory SET on_hand = MAX(0, on_hand - ?), updated_at=? WHERE id=?", (p["qty"], now, inv["id"]))
+                self.conn.execute("INSERT INTO stock_movements (inventory_id, type, qty, reference, reason, created_at) VALUES (?,?,?,?,?,?)",
+                                  (inv["id"], "out", p["qty"], dcode, f"Dispatch {reference or dcode} — lots: " + ", ".join(f"{a['lot_code']}×{a['qty']:g}" for a in p["allocations"]), now))
+                saved_lines.append({"line": p["line"], "product_id": inv["product_id"], "product_name": p["product"]["name"],
+                                    "inventory_id": inv["id"], "warehouse": inv["warehouse"], "qty": p["qty"],
+                                    "allocations": [{"batch_id": a["batch_id"], "lot_code": a["lot_code"], "qty": a["qty"], "expiry_date": a["expiry_date"]} for a in p["allocations"]]})
+            total_qty = round(sum(p["qty"] for p in plan), 4)
+            payload_hash = self._hash_payload({"lines": saved_lines, "reference": reference, "dispatched_by": dispatched_by,
+                                               "evidence_ref": evidence_ref, "total_qty": total_qty})
+            cur = self.conn.execute("INSERT INTO dispatch_proofs (code, reference, dispatched_by, evidence_ref, payload_hash, lines, total_qty, status, idempotency_key, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                                    (dcode, reference, dispatched_by, evidence_ref, payload_hash, json.dumps(saved_lines), total_qty, "dispatched", idem, now))
+            did = cur.lastrowid
+            self.conn.commit()
+        except ServiceError:
+            self.conn.rollback()
+            raise
+        except Exception as exc:
+            self.conn.rollback()
+            if idem:
+                ex = q1(self.conn, "SELECT * FROM dispatch_proofs WHERE idempotency_key=?", (idem,))
+                if ex:
+                    row = dict(ex); row["lines"] = engines.jloads(ex["lines"], [])
+                    return {"ok": True, "idempotent_replay": True, "dispatch": row}
+            raise exc
+        self._event("DispatchRecorded", "dispatch", did, f"{dcode} dispatched {total_qty:g} unit(s) across {len(saved_lines)} line(s) by {dispatched_by}; proof hash {payload_hash[:12]}…", "success")
+        self._audit(dispatched_by, "dispatch.record", "dispatch", did, f"{dcode} {payload_hash[:12]}")
+        return {"ok": True, "dispatch": {"id": did, "code": dcode, "reference": reference, "dispatched_by": dispatched_by,
+                                         "evidence_ref": evidence_ref, "payload_hash": payload_hash, "lines": saved_lines,
+                                         "total_qty": total_qty, "status": "dispatched", "created_at": now}}
+
+    def record_receipt(self, dispatch_id, body):
+        body = body or {}
+        d = q1(self.conn, "SELECT * FROM dispatch_proofs WHERE id=?", (int(dispatch_id),))
+        if not d:
+            raise ServiceError("Unknown dispatch", 404)
+        if d["status"] != "dispatched":
+            raise ServiceError(f"Dispatch {d['code']} already has a receipt ({d['status']})", 409)
+        try:
+            received = float(body.get("received_qty") if body.get("received_qty") not in (None, "") else 0)
+            damaged = float(body.get("damaged_qty") or 0)
+            missing = float(body.get("missing_qty") or 0)
+        except (TypeError, ValueError):
+            raise ServiceError("received_qty, damaged_qty and missing_qty must be numeric", 422)
+        if min(received, damaged, missing) < 0:
+            raise ServiceError("Quantities cannot be negative", 422)
+        total = round(received + damaged + missing, 4)
+        if abs(total - float(d["total_qty"] or 0)) > 1e-6:
+            raise ServiceError(f"Receipt does not reconcile: received + damaged + missing = {total:g} vs dispatched {float(d['total_qty'] or 0):g}", 422)
+        status = "received" if damaged <= 1e-9 and missing <= 1e-9 else "discrepancy"
+        received_by = str(body.get("received_by") or "customer").strip() or "customer"
+        rcode = self._next_doc("receipt_proofs", "RCP")
+        rid = insert(self.conn, "receipt_proofs", dict(code=rcode, dispatch_id=d["id"], received_qty=round(received, 4),
+                                                       damaged_qty=round(damaged, 4), missing_qty=round(missing, 4),
+                                                       condition=(body.get("condition") or "as dispatched"), received_by=received_by,
+                                                       notes=(body.get("notes") or "").strip() or None, evidence_ref=body.get("evidence_ref"),
+                                                       status=status, created_at=engines.now_iso()))
+        execute(self.conn, "UPDATE dispatch_proofs SET status=? WHERE id=?", (status, d["id"]))
+        self._event("ReceiptRecorded", "dispatch", d["id"], f"{rcode} for {d['code']} — received {received:g}, damaged {damaged:g}, missing {missing:g} ({status}).", "success" if status == "received" else "warning")
+        self._audit(received_by, "receipt.record", "dispatch", d["id"], rcode)
+        return {"ok": True, "receipt": q1(self.conn, "SELECT * FROM receipt_proofs WHERE id=?", (rid,)),
+                "dispatch": q1(self.conn, "SELECT id, code, status FROM dispatch_proofs WHERE id=?", (d["id"],))}
+
+    def list_dispatches(self):
+        rows = q(self.conn, "SELECT * FROM dispatch_proofs ORDER BY id DESC LIMIT 50")
+        for r in rows:
+            r["lines"] = engines.jloads(r.get("lines"), [])
+            r["receipt"] = q1(self.conn, "SELECT * FROM receipt_proofs WHERE dispatch_id=? ORDER BY id DESC LIMIT 1", (r["id"],))
+        return rows
 
     def commerce_summary(self):
         prod_rows = q(self.conn, "SELECT * FROM products")
