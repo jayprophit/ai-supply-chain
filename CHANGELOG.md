@@ -2,6 +2,35 @@
 
 All notable changes to **AI Supply Chain** (the AI Supply Chain Management System).
 
+## [1.7.0] — 2026-12-30 · WP-004 lifecycle core & ASC-F013/F014/F018/F019 integrity
+
+### Added
+- **Product lifecycle profiles** (`product_lifecycle`, 8 seeded profiles: chilled/ambient food, cement, power tools,
+  plant, digital licence) — shelf life, best-before, warranty months, service life, storage condition,
+  temperature range, hazmat class, recyclable/repairable, end-of-life plan. `GET /api/products/{id}/lifecycle`
+  returns profile + batches (with remaining days, expired/remaining qty) + recalls + `open_recall`.
+- **Batch/serial lots** (`stock_batches`): seeded cement lots CEM-2601-A (expires +12d) and -B (+75d);
+  `GET/POST /api/stock-batches`.
+- **Allocation engine** (`engines.allocate_batches`): FEFO / FIFO / LIFO, excludes expired, recalled, blocked
+  and exhausted lots. `POST /api/inventory/allocate` is atomic under `BEGIN IMMEDIATE` (all-or-nothing; batch
+  reservations + `reservations` rows), `POST /api/reservations/{id}/release`.
+- **Recall propagation** (`recalls`): `POST /api/recalls` (product or lot level) blocks matching lots, releases
+  their reservations, blocks stock fulfilment via batch-aware availability, and forces returns of recalled
+  products to quarantine; close recall endpoint.
+- **ASC-F013 fixed:** cumulative refund invariant enforced atomically inside one `BEGIN IMMEDIATE` transaction
+  (recomputes prior refunds and inserts under the write lock) — qualified by a two-connection threaded race test
+  with different idempotency keys (total refunded == line value; no duplicates).
+- **ASC-F014 partial:** versioned jurisdiction profiles (`jurisdictions`: UK CRA 2015 30-day faulty remedy,
+  EU 14-day withdrawal + faulty remedy, US-CA) with source, effective date and version; statutory basis returned
+  on every assessment; EU withdrawal right supersedes commercial policy within window.
+- Fulfilment stock availability now batch-aware: expired/recalled/reserved batch qty is not sellable.
+- Tables 40 → 45; endpoints 86 → 95; tests 219 Python (+13 in `test_lifecycle.py`).
+
+### Honest limitations
+- Product lifecycle UI, batch allocation UI, jurisdiction selector and recall console are API-first only.
+- Jurisdiction rules are demonstration data (not legal advice) and cover 3 profiles only.
+- No hosted backend/auth/tenancy/licence (OD-001 still open); no live ecosystem endpoints.
+
 ## [1.6.1] — 2026-12-30 · Integrity & safety hardening (ASC-F001–F012 reconciliation)
 
 ### Fixed / changed

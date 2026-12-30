@@ -19,7 +19,7 @@ TABLES = [
     "orders", "shipments", "rfqs", "bids", "robots", "robot_tasks", "devices", "protocols",
     "policies", "approvals", "events", "audit_log", "ip_registry",
     "channels", "marketplace_offers", "workers", "delivery_services", "labour_bookings",
-    "sales_orders", "sales_order_items", "market_signals", "rental_agreements", "subscriptions", "contracts", "returns", "recommerce_listings", "stock_quarantine", "supplier_applications", "supplier_scorecards", "price_history", "price_alerts", "ecosystem_systems", "integration_outbox",
+    "sales_orders", "sales_order_items", "market_signals", "rental_agreements", "subscriptions", "contracts", "returns", "recommerce_listings", "stock_quarantine", "supplier_applications", "supplier_scorecards", "price_history", "price_alerts", "ecosystem_systems", "integration_outbox", "product_lifecycle", "stock_batches", "recalls", "reservations", "jurisdictions",
 ]
 
 

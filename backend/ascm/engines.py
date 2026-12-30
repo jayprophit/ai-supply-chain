@@ -678,7 +678,8 @@ def _pnum(policies: dict, key: str, default: float) -> float:
 
 
 def return_assessment(condition: str = "new", ground: str = "change_of_mind", policies: dict | None = None,
-                      recyclable: bool = True) -> dict:
+                      recyclable: bool = True, jurisdiction: dict | None = None,
+                      days_since_purchase: int | None = None) -> dict:
     """Policy-driven return assessment.
 
     Refund percentages live in editable policies (demonstration defaults, not universal law).
@@ -697,11 +698,32 @@ def return_assessment(condition: str = "new", ground: str = "change_of_mind", po
         gr = "change_of_mind"
     statutory = gr in STATUTORY_GROUNDS
 
+    statutory_basis = None
+    jurisdiction_code = None
     if gr == "change_of_mind":
         defaults = {"new": 1.0, "opened": 1.0, "damaged": 0.0}
         pct = _pnum(policies, f"return_refund_change_of_mind_{cond}", defaults[cond])
+        if jurisdiction:
+            jurisdiction_code = jurisdiction.get("code")
+            if jurisdiction.get("change_of_mind_statutory"):
+                wd = int(jurisdiction.get("withdrawal_days") or 0)
+                if days_since_purchase is not None and days_since_purchase <= wd:
+                    pct = max(pct, 1.0)
+                    statutory_basis = (f"{jurisdiction_code}: statutory withdrawal right ({wd} days) — "
+                                       f"{jurisdiction.get('source', '')} (v{jurisdiction.get('version', '1.0')}, effective {jurisdiction.get('effective_date', '')})")
     else:
         pct = _pnum(policies, f"return_refund_{gr}", 1.0 if statutory else 0.0)
+        if jurisdiction:
+            jurisdiction_code = jurisdiction.get("code")
+            if statutory:
+                fd = int(jurisdiction.get("faulty_refund_days") or 30)
+                floor = float(jurisdiction.get("statutory_floor") or 1.0)
+                if days_since_purchase is None or days_since_purchase <= fd:
+                    pct = max(pct, floor)
+                    statutory_basis = (f"{jurisdiction_code}: statutory remedy within {fd} days — "
+                                       f"{jurisdiction.get('source', '')} (v{jurisdiction.get('version', '1.0')}, effective {jurisdiction.get('effective_date', '')})")
+                else:
+                    statutory_basis = f"{jurisdiction_code}: outside the {fd}-day statutory refund window — commercial/contract policy applies"
     pct = round(max(0.0, min(1.0, pct)), 4)
 
     if gr in ("faulty", "warranty", "transit_damage", "recall", "wrong_item", "customer_damage"):
@@ -717,8 +739,53 @@ def return_assessment(condition: str = "new", ground: str = "change_of_mind", po
         "condition": cond, "ground": gr, "ground_label": RETURN_GROUNDS[gr], "refund_pct": pct,
         "statutory": statutory, "action": action, "action_label": _CIRCULAR_LABELS[action],
         "requires_inspection": action == "quarantine", "note": _RETURN_NOTES[action],
-        "policy_driven": True,
+        "policy_driven": True, "statutory_basis": statutory_basis, "jurisdiction": jurisdiction_code,
+        "days_since_purchase": days_since_purchase,
     }
+
+
+ALLOCATION_STRATEGIES = ("fefo", "fifo", "lifo")
+
+
+def allocate_batches(batches: list[dict], qty: float, strategy: str = "fefo", today=None) -> dict:
+    """Pure batch allocator (FEFO default). Eligibility: available, not recalled, not expired, remaining > 0."""
+    today_s = str(today or today_date().isoformat())[:10]
+    strat = (strategy or "fefo").lower()
+    if strat not in ALLOCATION_STRATEGIES:
+        strat = "fefo"
+    eligible, excluded = [], []
+    for b in batches:
+        remaining = float(b.get("qty") or 0) - float(b.get("reserved") or 0)
+        reason = None
+        if b.get("status") != "available":
+            reason = f"status {b.get('status')}"
+        elif b.get("recall_id"):
+            reason = "recalled"
+        elif b.get("expiry_date") and str(b.get("expiry_date"))[:10] < today_s:
+            reason = "expired"
+        elif remaining <= 1e-9:
+            reason = "no remaining qty"
+        if reason:
+            excluded.append({"batch_id": b.get("id"), "lot_code": b.get("lot_code"), "reason": reason})
+        else:
+            eligible.append((b, remaining))
+    if strat == "fefo":
+        eligible.sort(key=lambda x: (str(x[0].get("expiry_date") or "9999-12-31"), str(x[0].get("received_at") or "")))
+    elif strat == "fifo":
+        eligible.sort(key=lambda x: (str(x[0].get("received_at") or "9999"), x[0].get("id") or 0))
+    else:
+        eligible.sort(key=lambda x: (str(x[0].get("received_at") or ""), x[0].get("id") or 0), reverse=True)
+    need = max(0.0, float(qty))
+    allocations = []
+    for b, remaining in eligible:
+        if need <= 1e-9:
+            break
+        take = min(remaining, need)
+        allocations.append({"batch_id": b.get("id"), "lot_code": b.get("lot_code"), "qty": round(take, 4),
+                            "expiry_date": b.get("expiry_date")})
+        need -= take
+    return {"strategy": strat, "requested": float(qty), "allocated": round(float(qty) - need, 4),
+            "shortfall": round(need, 4), "allocations": allocations, "excluded": excluded}
 
 
 def surplus_options(product: dict, excess_qty: float, unit_cost: float, sale_price: float | None = None) -> list[dict]:

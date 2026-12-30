@@ -638,8 +638,14 @@ class CommerceMixin:
             if not so_item:
                 raise ServiceError("Unknown sales order item", 404)
             product = self._product(so_item["product_id"])
+            so_id = so_item["sales_order_id"]
+            item_id = so_item["id"]
+            unit_price = float(so_item["unit_price"])
         else:
             product = self._product(body.get("product_id"))
+            so_id = body.get("sales_order_id")
+            item_id = None
+            unit_price = float(body["unit_price"]) if body.get("unit_price") not in (None, "") else (product.get("sale_price") if product else None)
         if not product:
             raise ServiceError("Unknown product", 404)
         try:
@@ -648,66 +654,68 @@ class CommerceMixin:
             raise ServiceError("qty must be numeric", 422)
         if qty <= 0:
             raise ServiceError("qty must be greater than zero", 422)
-        # ---- original transaction price (never inventory cost) ----
-        unit_price = None
-        if so_item is not None:
-            unit_price = float(so_item["unit_price"])
-            so = q1(self.conn, "SELECT * FROM sales_orders WHERE id=?", (so_item["sales_order_id"],)) or {}
-            so_id = so.get("id")
-            item_id = so_item["id"]
-        else:
-            so_id = body.get("sales_order_id")
-            item_id = None
-            if body.get("unit_price") not in (None, ""):
-                unit_price = float(body["unit_price"])
-            elif product.get("sale_price") is not None:
-                unit_price = float(product["sale_price"])
         if unit_price is None or unit_price <= 0:
             raise ServiceError("Original transaction price is required for a refund — inventory cost is not used", 422)
-        prior = 0.0
-        if item_id:
-            prior = float(q1(self.conn, "SELECT COALESCE(SUM(refund_amount), 0) AS s FROM returns WHERE sales_order_item_id=? AND status IN ('processed','pending_approval')", (item_id,))["s"] or 0)
+        unit_price = float(unit_price)
+        today_d = engines.today_date()
+        days_since = body.get("days_since_purchase")
+        if days_since in (None, "") and so_item is not None and so_id:
+            so_row = q1(self.conn, "SELECT created_at FROM sales_orders WHERE id=?", (so_id,))
+            created = engines.parse_date(so_row["created_at"]) if so_row else None
+            days_since = max(0, (today_d - created).days) if created else None
+        days_since = int(days_since) if days_since not in (None, "") else None
         policies = self.policies()
+        jur_code = str(body.get("jurisdiction") or policies.get("jurisdiction") or "UK")
+        jurisdiction = q1(self.conn, "SELECT * FROM jurisdictions WHERE code=?", (jur_code,))
         recyclable = (product.get("commerce_type") or "materials") != "food"
-        assess = engines.return_assessment(condition, ground, policies, recyclable)
-        gross = float(unit_price) * qty * assess["refund_pct"]
-        remaining_refundable = None
-        if so_item is not None:
-            line_total = float(unit_price) * float(so_item["qty"] or 0)
-            remaining_refundable = max(0.0, line_total - prior)
-        refund = round(min(gross, remaining_refundable) if remaining_refundable is not None else gross, 2)
-        refund = max(0.0, refund)
-        limit = float(policies.get("return_approval_limit", 250) or 0)
-        requires_approval = refund > limit
+        assess = engines.return_assessment(condition, ground, policies, recyclable,
+                                           jurisdiction=jurisdiction, days_since_purchase=days_since)
+        recall = q1(self.conn, "SELECT * FROM recalls WHERE product_id=? AND status='open' LIMIT 1", (product["id"],))
+        if recall:
+            assess["action"] = "quarantine"
+            assess["action_label"] = engines._CIRCULAR_LABELS["quarantine"]
+            assess["requires_inspection"] = True
+            assess["note"] = f"Open recall {recall['code']} — goods must be quarantined for safety review."
         idem = (str(body.get("idempotency_key") or "").strip() or None)
-        if idem:
-            existing = q1(self.conn, "SELECT id FROM returns WHERE idempotency_key=?", (idem,))
-            if existing:
-                out = self._return_full(existing["id"])
-                return {"ok": True, "idempotent_replay": True, "return": out, "assessment": engines.return_assessment(out["condition"], out["ground"], policies, recyclable),
-                        "refund": out["refund_amount"], "listing": out.get("listing"), "quarantine": out.get("quarantine")}
-        code = self._next_doc("returns", "RET")
-        now = engines.now_iso()
-        status = "pending_approval" if requires_approval else "processed"
-        refund_status = "pending_approval" if requires_approval else ("recorded" if refund > 0 else "none")
+        # ASC-F013 — atomic cumulative-refund invariant + idempotency under one IMMEDIATE write transaction.
+        self.conn.commit()
+        self.conn.execute("BEGIN IMMEDIATE")
         try:
-            rid = insert(self.conn, "returns", dict(
-                code=code, sales_order_id=so_id, sales_order_item_id=item_id, product_id=product["id"],
-                customer_name=(body.get("customer_name") or "Customer").strip() or "Customer",
-                qty=qty, unit_price=round(float(unit_price), 2), condition=condition, ground=ground,
-                reason=(body.get("reason") or "").strip() or None, action=assess["action"],
-                refund_amount=refund, refund_status=refund_status, status=status, approved_by=None,
-                listing_id=None, quarantine_id=None, idempotency_key=idem,
-                refund_execution="recorded_not_paid", created_at=now,
-                processed_at=None if requires_approval else now))
-        except Exception as exc:
             if idem:
-                existing = q1(self.conn, "SELECT id FROM returns WHERE idempotency_key=?", (idem,))
-                if existing:
-                    out = self._return_full(existing["id"])
+                ex = self.conn.execute("SELECT id FROM returns WHERE idempotency_key=?", (idem,)).fetchone()
+                if ex:
+                    self.conn.commit()
+                    out = self._return_full(ex["id"])
                     return {"ok": True, "idempotent_replay": True, "return": out, "assessment": assess,
                             "refund": out["refund_amount"], "listing": out.get("listing"), "quarantine": out.get("quarantine")}
-            raise exc
+            prior = 0.0
+            remaining_refundable = None
+            if item_id:
+                prior = float(self.conn.execute("SELECT COALESCE(SUM(refund_amount),0) FROM returns WHERE sales_order_item_id=? AND status IN ('processed','pending_approval')", (item_id,)).fetchone()[0] or 0)
+                remaining_refundable = max(0.0, unit_price * float(so_item["qty"] or 0) - prior)
+            gross = unit_price * qty * assess["refund_pct"]
+            refund = min(gross, remaining_refundable) if remaining_refundable is not None else gross
+            refund = round(max(0.0, refund), 2)
+            limit = float(policies.get("return_approval_limit", 250) or 0)
+            requires_approval = refund > limit
+            code = self._next_doc("returns", "RET")
+            now = engines.now_iso()
+            status = "pending_approval" if requires_approval else "processed"
+            refund_status = "pending_approval" if requires_approval else ("recorded" if refund > 0 else "none")
+            cur = self.conn.execute(
+                "INSERT INTO returns (code, sales_order_id, sales_order_item_id, product_id, customer_name, qty, unit_price, condition, ground, reason, action, refund_amount, refund_status, status, approved_by, listing_id, quarantine_id, idempotency_key, refund_execution, created_at, processed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (code, so_id, item_id, product["id"], (body.get("customer_name") or "Customer").strip() or "Customer",
+                 qty, round(unit_price, 2), condition, ground, (body.get("reason") or "").strip() or None,
+                 assess["action"], refund, refund_status, status, None, None, None, idem, "recorded_not_paid", now,
+                 None if requires_approval else now))
+            rid = cur.lastrowid
+            self.conn.commit()
+        except Exception:
+            try:
+                self.conn.rollback()
+            except Exception:
+                pass
+            raise
         if requires_approval:
             self._event("ReturnApprovalRequested", "return", rid,
                         f"{code} — refund £{refund:,.2f} exceeds approval limit £{limit:,.0f}; disposition and refund held pending human approval.",
@@ -716,9 +724,9 @@ class CommerceMixin:
             self._dispose_return(rid)
         self._audit("returns", "return.create", "return", rid, f"{code} {ground}/{condition} refund {refund}")
         out = self._return_full(rid)
-        return {"ok": True, "request_id": self.random.randint(100000, 999999), "return": out, "assessment": assess,
-                "refund": refund, "prior_refunds": round(prior, 2), "requires_approval": requires_approval,
-                "refund_execution": "recorded_not_paid", "listing": out.get("listing"), "quarantine": out.get("quarantine")}
+        return {"ok": True, "return": out, "assessment": assess, "refund": refund, "prior_refunds": round(prior, 2),
+                "requires_approval": requires_approval, "refund_execution": "recorded_not_paid",
+                "listing": out.get("listing"), "quarantine": out.get("quarantine")}
 
     def approve_return(self, rid, actor="J. Powell"):
         r = q1(self.conn, "SELECT * FROM returns WHERE id=?", (rid,))
@@ -1201,6 +1209,171 @@ class CommerceMixin:
         self._audit("recommerce", "listing.reconcile", "recommerce", listing_id, f"{status}")
         return {"ok": True, "listing": q1(self.conn, "SELECT * FROM recommerce_listings WHERE id=?", (listing_id,))}
 
+    # ------------------------------------------------------------------ #
+    # WP-004: product lifecycle, batch/serial tracking, recalls, allocation
+    # ------------------------------------------------------------------ #
+    def list_jurisdictions(self):
+        return q(self.conn, "SELECT * FROM jurisdictions ORDER BY code")
+
+    def get_product_lifecycle(self, product_id):
+        product = self._product(int(product_id))
+        if not product:
+            raise ServiceError("Unknown product", 404)
+        profile = q1(self.conn, "SELECT * FROM product_lifecycle WHERE product_id=?", (product["id"],)) or {}
+        batches = q(self.conn, "SELECT * FROM stock_batches WHERE product_id=? ORDER BY expiry_date, id", (product["id"],))
+        recalls = q(self.conn, "SELECT * FROM recalls WHERE product_id=? ORDER BY id DESC", (product["id"],))
+        today = engines.today_date()
+        today_s = today.isoformat()
+        out_batches = []
+        for b in batches:
+            row = dict(b)
+            exp = engines.parse_date(b.get("expiry_date"))
+            row["remaining_days"] = (exp - today).days if exp else None
+            row["expired"] = bool(exp and exp < today)
+            row["remaining_qty"] = round(max(0.0, float(b["qty"] or 0) - float(b["reserved"] or 0)), 2)
+            out_batches.append(row)
+        return {
+            "product": {"id": product["id"], "sku": product["sku"], "name": product["name"], "unit": product["unit"],
+                        "commerce_type": product.get("commerce_type") or "materials",
+                        "shelf_life_days": product.get("shelf_life_days"), "cold_chain": product.get("cold_chain")},
+            "profile": profile, "batches": out_batches, "recalls": recalls,
+            "open_recall": any(r["status"] == "open" for r in recalls),
+            "lifecycle_fields": ["manufacture_date", "expiry_date", "best_before", "warranty_months",
+                                 "service_life_months", "condition", "storage_condition", "hazmat_class",
+                                 "recall_status", "end_of_life_plan"],
+        }
+
+    def list_stock_batches(self, product_id=None):
+        sql = """SELECT sb.*, p.name AS product_name, p.unit FROM stock_batches sb JOIN products p ON p.id=sb.product_id"""
+        if product_id:
+            return q(self.conn, sql + " WHERE sb.product_id=? ORDER BY sb.expiry_date, sb.id", (int(product_id),))
+        return q(self.conn, sql + " ORDER BY sb.product_id, sb.expiry_date, sb.id")
+
+    def add_stock_batch(self, body):
+        try:
+            inv = q1(self.conn, "SELECT * FROM inventory WHERE id=?", (int(body.get("inventory_id")),))
+            qty = float(body.get("qty") or 0)
+        except (TypeError, ValueError):
+            raise ServiceError("inventory_id and qty are required", 422)
+        if not inv:
+            raise ServiceError("Unknown inventory item", 404)
+        if qty <= 0:
+            raise ServiceError("qty must be greater than zero", 422)
+        product = self._product(inv["product_id"])
+        lot = str(body.get("lot_code") or f"LOT-{engines.now_dt().strftime('%y%m%d')}-{self.random.randint(100, 999)}")
+        row = dict(inventory_id=inv["id"], product_id=product["id"], lot_code=lot, serial_no=body.get("serial_no") or None,
+                   qty=qty, reserved=0, mfg_date=body.get("mfg_date"), expiry_date=body.get("expiry_date"),
+                   best_before=body.get("best_before"), received_at=engines.now_iso(), condition=body.get("condition") or "new",
+                   status=body.get("status") or "available", recall_id=None)
+        bid = insert(self.conn, "stock_batches", row)
+        self._event("StockBatchAdded", "inventory", inv["id"], f"Batch {lot} — {qty:g} × {product['name']} added" + (f" (expires {row['expiry_date']})" if row["expiry_date"] else "") + ".", "info")
+        self._audit("warehouse", "batch.add", "stock_batch", bid, lot)
+        return {"ok": True, "batch": q1(self.conn, "SELECT * FROM stock_batches WHERE id=?", (bid,)), "batch_id": bid}
+
+    def list_recalls(self):
+        return q(self.conn, """SELECT r.*, p.name AS product_name, p.unit FROM recalls r LEFT JOIN products p ON p.id=r.product_id
+                               ORDER BY CASE r.status WHEN 'open' THEN 0 ELSE 1 END, r.id DESC""")
+
+    def issue_recall(self, body):
+        body = body or {}
+        product = self._product(body.get("product_id"))
+        if not product:
+            raise ServiceError("Unknown product", 404)
+        reason = str(body.get("reason") or "").strip()
+        if not reason:
+            raise ServiceError("reason is required for a recall", 422)
+        lot_code = (str(body.get("lot_code") or "").strip() or None)
+        code = self._next_doc("recalls", "RCL")
+        now = engines.now_iso()
+        rid = insert(self.conn, "recalls", dict(code=code, product_id=product["id"], lot_code=lot_code, reason=reason,
+                                                severity=body.get("severity") or "high", status="open", issued_at=now, closed_at=None))
+        if lot_code:
+            affected = q(self.conn, "SELECT * FROM stock_batches WHERE product_id=? AND lot_code=? AND status='available'", (product["id"], lot_code))
+        else:
+            affected = q(self.conn, "SELECT * FROM stock_batches WHERE product_id=? AND status='available'", (product["id"],))
+        for b in affected:
+            execute(self.conn, "UPDATE stock_batches SET status='recalled', recall_id=? WHERE id=?", (rid, b["id"]))
+            execute(self.conn, "UPDATE reservations SET status='released' WHERE batch_id=? AND status='reserved'", (b["id"],))
+        self._event("RecallIssued", "recall", rid,
+                    f"{code} — {product['name']}{(' lot ' + lot_code) if lot_code else ''}: {len(affected)} batch(es) blocked from allocation/fulfilment. Reason: {reason}", "critical")
+        self._audit("quality", "recall.issue", "recall", rid, code)
+        return {"ok": True, "recall": q1(self.conn, "SELECT * FROM recalls WHERE id=?", (rid,)),
+                "affected_batches": [{"id": b["id"], "lot_code": b["lot_code"], "qty": b["qty"]} for b in affected]}
+
+    def close_recall(self, recall_id):
+        r = q1(self.conn, "SELECT * FROM recalls WHERE id=?", (recall_id,))
+        if not r:
+            raise ServiceError("Unknown recall", 404)
+        if r["status"] == "closed":
+            return {"ok": False, "message": "Recall is already closed"}
+        execute(self.conn, "UPDATE recalls SET status='closed', closed_at=? WHERE id=?", (engines.now_iso(), recall_id))
+        self._event("RecallClosed", "recall", recall_id, f"{r['code']} closed (batches remain blocked until manually dispositioned).", "info")
+        return {"ok": True, "recall": q1(self.conn, "SELECT * FROM recalls WHERE id=?", (recall_id,))}
+
+    def allocate_stock(self, body):
+        """Atomic, strategy-driven batch allocation/reservation (FEFO default). All-or-nothing under BEGIN IMMEDIATE."""
+        body = body or {}
+        product = self._product(body.get("product_id"))
+        if not product:
+            raise ServiceError("Unknown product", 404)
+        try:
+            qty = float(body.get("qty") or 0)
+        except (TypeError, ValueError):
+            raise ServiceError("qty must be numeric", 422)
+        if qty <= 0:
+            raise ServiceError("qty must be greater than zero", 422)
+        strategy = str(body.get("strategy") or "fefo").lower()
+        if strategy not in engines.ALLOCATION_STRATEGIES:
+            raise ServiceError("strategy must be fefo, fifo or lifo", 422)
+        reference = body.get("reference") or "ALLOC"
+        self.conn.commit()
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            batches = [dict(r) for r in self.conn.execute("SELECT * FROM stock_batches WHERE product_id=? ORDER BY id", (product["id"],)).fetchall()]
+            plan = engines.allocate_batches(batches, qty, strategy)
+            if plan["shortfall"] > 1e-6:
+                self.conn.rollback()
+                return {"ok": False, "message": f"Insufficient eligible stock — allocated {plan['allocated']:g}, shortfall {plan['shortfall']:g}",
+                        "plan": plan}
+            codes = []
+            for a in plan["allocations"]:
+                self.conn.execute("UPDATE stock_batches SET reserved = COALESCE(reserved,0) + ? WHERE id=?", (a["qty"], a["batch_id"]))
+                rcode = self._next_doc("reservations", "RES")
+                self.conn.execute("INSERT INTO reservations (code, batch_id, product_id, qty, reference, status, created_at) VALUES (?,?,?,?,?,?,?)",
+                                  (rcode, a["batch_id"], product["id"], a["qty"], reference, "reserved", engines.now_iso()))
+                codes.append(rcode)
+            self.conn.commit()
+        except ServiceError:
+            self.conn.rollback()
+            raise
+        except Exception:
+            self.conn.rollback()
+            raise
+        self._event("StockAllocated", "inventory", product["id"],
+                    f"{qty:g} × {product['name']} reserved via {strategy.upper()} — batches: " + ", ".join(f"{a['lot_code']}×{a['qty']:g}" for a in plan["allocations"]) + ".", "info")
+        self._audit("warehouse", "stock.allocate", "product", product["id"], f"{qty:g} {strategy}")
+        return {"ok": True, "strategy": strategy, "allocations": plan["allocations"], "reservation_codes": codes,
+                "excluded": plan["excluded"], "requested": qty, "allocated": plan["allocated"]}
+
+    def release_reservation(self, res_id):
+        r = q1(self.conn, "SELECT * FROM reservations WHERE id=?", (res_id,))
+        if not r:
+            raise ServiceError("Unknown reservation", 404)
+        if r["status"] != "reserved":
+            return {"ok": False, "message": f"Reservation is already {r['status']}"}
+        self.conn.commit()
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = self.conn.execute("UPDATE reservations SET status='released' WHERE id=? AND status='reserved'", (res_id,))
+            if cur.rowcount:
+                self.conn.execute("UPDATE stock_batches SET reserved = MAX(0, COALESCE(reserved,0) - ?) WHERE id=?", (r["qty"], r["batch_id"]))
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        self._event("ReservationReleased", "inventory", r["product_id"], f"{r['code']} released ({r['qty']:g}).", "info")
+        return {"ok": True, "reservation": q1(self.conn, "SELECT * FROM reservations WHERE id=?", (res_id,))}
+
     def commerce_summary(self):
         prod_rows = q(self.conn, "SELECT * FROM products")
         by_type: dict[str, int] = {}
@@ -1292,6 +1465,13 @@ class CommerceMixin:
             pickup = bool(channel and channel.get("kind") in ("pos_local", "trade_counter"))
             for i in q(self.conn, "SELECT * FROM inventory WHERE product_id=?", (product["id"],)):
                 available = float(i["on_hand"]) - float(i["reserved"])
+                batches = q(self.conn, "SELECT * FROM stock_batches WHERE inventory_id=?", (i["id"],))
+                if batches:
+                    _today = engines.today_date().isoformat()
+                    sellable = sum(max(0.0, float(b["qty"] or 0) - float(b["reserved"] or 0)) for b in batches
+                                   if b["status"] == "available" and not b.get("recall_id")
+                                   and (not b.get("expiry_date") or str(b["expiry_date"]) >= _today))
+                    available = min(available, sellable)
                 eligible = available >= qty
                 reason = None if eligible else f"Insufficient stock ({available:g} available)"
                 ds_list = self._delivery_services_for(product, channel, qty) if eligible else []

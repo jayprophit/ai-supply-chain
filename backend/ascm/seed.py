@@ -379,6 +379,8 @@ POLICIES = [
          description="When off, recommerce listings are INTERNAL records only — nothing is published externally.", kind="bool"),
     dict(key="price_alert_threshold_pct", value="5", label="Price alert threshold (%)",
          description="Trigger a price alert when an offer moves by at least this percentage vs recorded history.", kind="number"),
+    dict(key="jurisdiction", value="UK", label="Consumer-rights jurisdiction",
+         description="Jurisdiction profile applied to returns (UK / EU / US-CA). Demonstration rules only — not legal advice.", kind="select:UK,EU,US-CA"),
 ]
 
 IP_REGISTRY = [

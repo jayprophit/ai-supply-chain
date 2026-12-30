@@ -1425,7 +1425,7 @@ class SupplyChainService(CommerceMixin):
             maturity[row["maturity"]] = maturity.get(row["maturity"], 0) + 1
         return {
             "system": "AI Supply Chain Management System",
-            "version": "1.6.1",
+            "version": "1.7.0",
             "generated_at": engines.now_iso(),
             "stats": {
                 "suppliers": q1(self.conn, "SELECT COUNT(*) AS c FROM suppliers")["c"],
@@ -1474,6 +1474,9 @@ class SupplyChainService(CommerceMixin):
                 "GET /api/price-alerts", "POST /api/price-alerts/scan", "POST /api/price-alerts/{id}/ack", "GET /api/price-history",
                 "GET /api/integration/systems", "GET /api/integration/contracts", "POST /api/integration/systems/{code}/ping",
                 "POST /api/integration/invoke", "GET /api/integration/outbox", "POST /api/recommerce/{id}/reconcile",
+                "GET /api/jurisdictions", "GET /api/products/{id}/lifecycle", "GET/POST /api/stock-batches",
+                "GET/POST /api/recalls", "POST /api/recalls/{id}/close", "POST /api/inventory/allocate",
+                "POST /api/reservations/{id}/release",
             ],
             "maturity_labels": {
                 "production": "Production ready", "beta": "Beta", "experimental": "Experimental",

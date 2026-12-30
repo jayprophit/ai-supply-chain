@@ -6,7 +6,7 @@ import json
 from datetime import timedelta
 
 from . import engines
-from .db import insert, q
+from .db import insert, q, q1
 
 
 def _j(v):
@@ -523,6 +523,36 @@ def seed_commerce(conn):
                                                 language=lang, license=lic, default_branch=branch, last_pushed=pushed,
                                                 integration_mode="adapter_defined", connected=0, capabilities=_j(caps),
                                                 contract_version="ascm-federation/1.0", notes=notes))
+
+    # ---- jurisdictions (demonstration profiles — versioned, not legal advice) ----
+    for code, name, cr, wd, frd, opened, com_stat, src, eff in [
+        ("UK", "United Kingdom", 30, 0, 30, 1, 0, "Consumer Rights Act 2015 (30-day short-term right to reject faulty goods); no general change-of-mind right", "2015-10-01"),
+        ("EU", "European Union", 24, 14, 30, 1, 1, "Consumer Rights Directive 2011/83/EU (14-day withdrawal) + Sale of Goods Directive (EU) 2019/771", "2022-01-01"),
+        ("US-CA", "United States — California", 30, 0, 30, 1, 0, "California Civil Code implied warranty provisions; no general change-of-mind right", "2024-01-01"),
+    ]:
+        insert(conn, "jurisdictions", dict(code=code, name=name, consumer_rights_days=cr, withdrawal_days=wd, faulty_refund_days=frd,
+                                           statutory_floor=1.0, opened_return_allowed=opened, change_of_mind_statutory=com_stat,
+                                           source=src, effective_date=eff, version="1.0"))
+    for pid, prof, sl, bb, wm, slm, stor, tmin, tmax, haz, rec, rep, eol in [
+        (2005, "food_chilled", 1, 0, 0, 0, "Chilled 0–5 °C", 0, 5, None, 0, 0, "Compost / anaerobic digestion after safety check"),
+        (2006, "food_ambient", 120, 90, 0, 0, "Cool dry", None, None, None, 1, 0, "Recycle packaging; compost grounds"),
+        (2007, "food_chilled", 5, 3, 0, 0, "Chilled 0–5 °C", 0, 5, None, 0, 0, "Return to supplier for safe disposal"),
+        (2008, "food_chilled", 3, 0, 0, 0, "Chilled 0–5 °C", 0, 5, None, 0, 0, "Compost after safety check"),
+        (1002, "construction_cement", 90, 0, 12, 24, "Dry, sealed, off ground", 5, 30, None, 0, 0, "Use within shelf life; hardened waste to licensed recycler"),
+        (2001, "electronics_power_tool", None, None, 24, 60, "Dry", None, None, "Li-ion battery (UN3481)", 1, 1, "Battery take-back; refurbishment/resale"),
+        (2022, "machinery_plant", None, None, 12, 120, "Outdoor (returned clean)", -5, 40, None, 1, 1, "Refurbish/re-rent; scrap steel recycle"),
+        (2009, "digital_licence", None, None, 12, 12, "Digital", None, None, None, 0, 0, "Licence expiry; no physical disposal"),
+    ]:
+        insert(conn, "product_lifecycle", dict(product_id=pid, category_profile=prof, shelf_life_days=sl, best_before_days=bb,
+                                               warranty_months=wm, service_life_months=slm, storage_condition=stor,
+                                               temp_min_c=tmin, temp_max_c=tmax, hazmat_class=haz, recyclable=rec,
+                                               repairable=rep, end_of_life_plan=eol))
+    cement_inv = q1(conn, "SELECT * FROM inventory WHERE product_id=1002 AND warehouse LIKE 'Central%'")
+    if cement_inv:
+        for lot, qty, mfg, exp, hrs in [("CEM-2601-A", 70, _day(-45), _day(12), 24 * 40), ("CEM-2601-B", 70, _day(-10), _day(75), 24 * 5)]:
+            insert(conn, "stock_batches", dict(inventory_id=cement_inv["id"], product_id=1002, lot_code=lot, serial_no=None,
+                                               qty=qty, reserved=0, mfg_date=mfg, expiry_date=exp, best_before=None,
+                                               received_at=_stamp(hrs), condition="new", status="available", recall_id=None))
 
     # ---- seeded return + recommerce listing -------------------------------------
     ret_code = f"RET-{year}-0001"

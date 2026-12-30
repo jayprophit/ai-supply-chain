@@ -161,6 +161,15 @@ class Api:
             if seg == ["price-history"]:
                 pid = self._int(query["product_id"], "product_id") if "product_id" in query else None
                 return 200, {"ok": True, "data": svc.list_price_history(pid, limit)}
+            if seg == ["jurisdictions"]:
+                return 200, {"ok": True, "data": svc.list_jurisdictions()}
+            if len(seg) == 3 and seg[0] == "products" and seg[2] == "lifecycle":
+                return 200, {"ok": True, "data": svc.get_product_lifecycle(self._int(seg[1]))}
+            if seg == ["stock-batches"]:
+                pid = self._int(query["product_id"], "product_id") if "product_id" in query else None
+                return 200, {"ok": True, "data": svc.list_stock_batches(pid)}
+            if seg == ["recalls"]:
+                return 200, {"ok": True, "data": svc.list_recalls()}
             if seg == ["integration", "systems"]:
                 return 200, {"ok": True, "data": svc.list_integration_systems()}
             if seg == ["integration", "contracts"]:
@@ -241,6 +250,16 @@ class Api:
                 return 200, svc.reject_return(self._int(seg[1]), body.get("actor") or "J. Powell", body.get("reason") or "Rejected")
             if len(seg) == 3 and seg[0] == "recommerce" and seg[2] == "reconcile":
                 return 200, svc.reconcile_listing(self._int(seg[1]), body)
+            if seg == ["stock-batches"]:
+                return 201, svc.add_stock_batch(body)
+            if seg == ["recalls"]:
+                return 201, svc.issue_recall(body)
+            if len(seg) == 3 and seg[0] == "recalls" and seg[2] == "close":
+                return 200, svc.close_recall(self._int(seg[1]))
+            if seg == ["inventory", "allocate"]:
+                return 200, svc.allocate_stock(body)
+            if len(seg) == 3 and seg[0] == "reservations" and seg[2] == "release":
+                return 200, svc.release_reservation(self._int(seg[1]))
             if len(seg) == 3 and seg[0] == "quarantine" and seg[2] == "resolve":
                 return 200, svc.resolve_quarantine(self._int(seg[1]), body)
             if seg == ["suppliers", "onboard"]:

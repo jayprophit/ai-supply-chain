@@ -7,7 +7,7 @@ A full-stack, dependency-free supply-chain system for **all commerce types** —
 - **Public report:** [`docs/PUBLIC_REPORT.md`](docs/PUBLIC_REPORT.md) · standalone HTML in `dist/ascm-public-report.html`.
 - **Offline interactive panel:** `dist/ascm-panel.html` (single file, no server needed).
 
-**Version 1.6.1** · 206 Python tests + 113 in-app JS checks · zero dependencies
+**Version 1.7.0** · 219 Python tests + 113 in-app JS checks · zero dependencies
 
 ## Quick start
 
@@ -23,7 +23,7 @@ Open `frontend/index.html` directly (or `dist/ascm-panel.html`) to use the offli
 
 ```bash
 cd backend
-python3 -m unittest discover -s tests -v      # 206 tests
+python3 -m unittest discover -s tests -v      # 219 tests
 ```
 
 Coverage: spec matching, landed cost, scoring, policy decisions, inventory economics, routing, protocol selection, service workflows (analysis, RFQ, auction, award, approvals, receipts, replenishment, twin, robotics), all-commerce fulfilment (channels, marketplaces, cold chain, digital, labour, transport, sales orders), and the live HTTP server. Plus 113 in-app JS checks in the ASCM app self-test.
@@ -34,12 +34,12 @@ Coverage: spec matching, landed cost, scoring, policy decisions, inventory econo
 backend/
   run.py                    entry point (python3 backend/run.py --port 8787 --reset)
   ascm/
-    db.py                   schema (40 tables) + connection helpers
+    db.py                   schema (45 tables) + connection helpers
     seed.py                 realistic UK construction dataset
     geo.py                  haversine distance
     engines.py              pure decision engines (no I/O)
     service.py              orchestration, workflows, events, audit, digital twin
-    api.py                  stdlib HTTP API (86 endpoints) + static file server
+    api.py                  stdlib HTTP API (95 endpoints) + static file server
     commerce.py             all-commerce mixin: channels, marketplaces, fulfilment, sales orders, workers
     errors.py               shared ServiceError
     seed_commerce.py        commerce seed: channels, marketplace offers, workers, delivery services, sales orders
@@ -82,6 +82,7 @@ dist/                       generated single-file panel + standalone report
 | **All-commerce** | 12 sales channels (local shop/POS, online store, Amazon FBA/seller-fulfilled, eBay, Etsy, wholesale, trade counter, phone, food app), 13 marketplace listings, stock vs supplier vs dropship vs marketplace vs digital vs labour vs transport fulfilment options, CPU-scored and compared with channel fees and true margin |
 | **Labour & services** | Vetted worker pool (skills, CSCS/JIB/Driving/Food Hygiene cards, day rates, ratings); book/release; skill + certification matching; booked workers excluded from quotes |
 | **Market intelligence** | 30/90-day price movement, forecast, volatility and liquidity per product, turned into one of six buying recommendations — Buy now, Wait, Lock price, Buy bulk, Use alternative, Source locally — with reasons and a 30-day index chart, embedded in every fulfilment quote |
+| **Lifecycle (v1.7.0)** | WP-004 core: product lifecycle profiles (shelf life, best-before, warranty, service life, storage/temperature, hazmat, recyclable/repairable, end-of-life plan), batch & serial lots with expiry, FEFO/FIFO/LIFO allocation engine, atomic reservations, expiry-blocked stock availability, recall propagation (product or lot level, forced quarantine on return), jurisdiction-aware return rules (UK/EU/US-CA versioned profiles) and atomic cumulative refund enforcement |
 | **Hardening (v1.6.0)** | Policy-driven return grounds (statutory → quarantine, approval gate, prior-refund cap, no inventory-cost fallback), quarantine resolution (restock/repair/refurbish/resale/donate/recycle/dispose), internal-vs-published listings flag, supplier onboarding & evidence-bearing scorecards, price history + alert scanning, ecosystem federation registry & honest adapter contracts |
 | **Returns & recommerce** | Condition-based refunds (new 100% restock / opened 90% resell / damaged 50% recycle-or-donate), surplus stock above maximum scored across resell · reuse · donate · recycle with recovery, CO₂ and landfill estimates, recommerce listings |
 | **Framework contracts** | Locked prices and committed volumes with suppliers; active contracts appear as a fulfilment option and advice becomes Use contract; call-offs raise POs at the contract rate and draw down the commitment |
@@ -146,7 +147,7 @@ make docker        # build the container image
 docker run -p 8787:8787 jayprophit/ai-supply-chain   # live API + app on :8787
 ```
 
-GitHub Actions (`.github/workflows/ci.yml`) runs the 206-test suite on every push and pull request.
+GitHub Actions (`.github/workflows/ci.yml`) runs the 219-test suite on every push and pull request.
 
 ## Owner decisions & licence
 

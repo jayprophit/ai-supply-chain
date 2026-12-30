@@ -1,7 +1,7 @@
 # AI Supply Chain Management System — Public Report
 
 **Genesis-aligned procurement, inventory, logistics and robotics coordination**
-Version 1.6.1 · Public edition
+Version 1.7.0 · Public edition
 
 ---
 
@@ -20,9 +20,9 @@ The build continues a long-running Genesis planning thread covering automated pr
 | Decision engines | Spec matching, landed cost, multi-criteria scoring, policy evaluation, inventory economics, routing, adaptive communications, all-commerce fulfilment scoring |
 | Service layer | End-to-end workflows, digital-twin simulations, domain events, audit log |
 | Persistence | SQLite, 40 tables — suppliers, offers, RFQs, orders, inventory, logistics, robotics, protocols, policies, plus channels, marketplace_offers, workers, delivery_services, labour_bookings, sales_orders and sales_order_items |
-| API | 86 REST endpoints (stdlib `http.server`), static hosting, CORS, safe path handling |
+| API | 95 REST endpoints (stdlib `http.server`), static hosting, CORS, safe path handling |
 | Front end | Mobile-first SPA: 14 workspaces (incl. Commerce, Contracts, Recommerce and Labour & services), SVG charts, agent pipeline, sheets, toasts, dark design system |
-| Quality | 206 automated Python tests + 113 in-app JavaScript checks — engines, service workflows, all-commerce flows, a live HTTP server and every view rendered |
+| Quality | 219 automated Python tests + 113 in-app JavaScript checks — engines, service workflows, all-commerce flows, a live HTTP server and every view rendered |
 | Dependencies | **None** — Python 3 standard library + SQLite only |
 
 ---
@@ -62,7 +62,7 @@ Persistence — SQLite (40 tables)
   inventory · stock_movements · shipments · robots · robot_tasks · devices
   protocols · policies · approvals · events · audit_log · ip_registry
         │
-HTTP API (86 endpoints, JSON) + static hosting
+HTTP API (95 endpoints, JSON) + static hosting
         │
 Front end SPA (vanilla JS + CSS design system)
   live API when served over HTTP · identical JS demo engine when offline
@@ -230,7 +230,7 @@ python3 tools/export_demo.py              # regenerate frontend/demo-data.js
 python3 ../tools/build_panel.py           # rebuild offline panel + this report
 ```
 
-**Verification:** 206 automated Python tests + 113 in-app JavaScript checks pass on Python 3.14 with SQLite 3.54 and zero third-party packages. Static file serving blocks path traversal; API errors return structured JSON.
+**Verification:** 219 automated Python tests + 113 in-app JavaScript checks pass on Python 3.14 with SQLite 3.54 and zero third-party packages. Static file serving blocks path traversal; API errors return structured JSON.
 
 ---
 

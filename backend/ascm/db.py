@@ -640,6 +640,30 @@ CREATE TABLE IF NOT EXISTS integration_outbox (
     created_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS product_lifecycle (
+    product_id INTEGER PRIMARY KEY REFERENCES products(id),
+    category_profile TEXT, shelf_life_days INTEGER, best_before_days INTEGER, warranty_months INTEGER,
+    service_life_months INTEGER, storage_condition TEXT, temp_min_c REAL, temp_max_c REAL,
+    hazmat_class TEXT, recyclable INTEGER DEFAULT 0, repairable INTEGER DEFAULT 0, end_of_life_plan TEXT
+);
+CREATE TABLE IF NOT EXISTS stock_batches (
+    id INTEGER PRIMARY KEY, inventory_id INTEGER REFERENCES inventory(id), product_id INTEGER REFERENCES products(id),
+    lot_code TEXT, serial_no TEXT, qty REAL DEFAULT 0, reserved REAL DEFAULT 0, mfg_date TEXT, expiry_date TEXT,
+    best_before TEXT, received_at TEXT, condition TEXT DEFAULT 'new', status TEXT DEFAULT 'available', recall_id INTEGER
+);
+CREATE TABLE IF NOT EXISTS recalls (
+    id INTEGER PRIMARY KEY, code TEXT UNIQUE, product_id INTEGER REFERENCES products(id), lot_code TEXT,
+    reason TEXT, severity TEXT DEFAULT 'high', status TEXT DEFAULT 'open', issued_at TEXT, closed_at TEXT
+);
+CREATE TABLE IF NOT EXISTS reservations (
+    id INTEGER PRIMARY KEY, code TEXT UNIQUE, batch_id INTEGER REFERENCES stock_batches(id), product_id INTEGER,
+    qty REAL, reference TEXT, status TEXT DEFAULT 'reserved', created_at TEXT
+);
+CREATE TABLE IF NOT EXISTS jurisdictions (
+    code TEXT PRIMARY KEY, name TEXT, consumer_rights_days INTEGER DEFAULT 30, withdrawal_days INTEGER DEFAULT 0,
+    faulty_refund_days INTEGER DEFAULT 30, statutory_floor REAL DEFAULT 1.0, opened_return_allowed INTEGER DEFAULT 1,
+    change_of_mind_statutory INTEGER DEFAULT 0, source TEXT, effective_date TEXT, version TEXT DEFAULT '1.0'
+);
 CREATE INDEX IF NOT EXISTS idx_offers_product ON offers(product_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_returns_idem ON returns(idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_mp_product ON marketplace_offers(product_id);
@@ -657,6 +681,7 @@ def connect(path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(path, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 5000")
     return conn
 
 
