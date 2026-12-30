@@ -434,6 +434,43 @@ CREATE TABLE IF NOT EXISTS sales_order_items (
     cost REAL,
     option TEXT DEFAULT '{}',
     ref TEXT,
+    period_units REAL DEFAULT 1,
+    return_date TEXT,
+    created_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS rental_agreements (
+    id INTEGER PRIMARY KEY,
+    code TEXT UNIQUE,
+    sales_order_id INTEGER,
+    product_id INTEGER REFERENCES products(id),
+    supplier_id INTEGER,
+    customer_name TEXT,
+    qty REAL DEFAULT 1,
+    rate_unit TEXT DEFAULT 'day',
+    rate REAL,
+    deposit REAL DEFAULT 0,
+    start_date TEXT,
+    return_date TEXT,
+    status TEXT DEFAULT 'active',
+    late_fee REAL DEFAULT 0,
+    created_at TEXT,
+    returned_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS subscriptions (
+    id INTEGER PRIMARY KEY,
+    code TEXT UNIQUE,
+    sales_order_id INTEGER,
+    customer_name TEXT,
+    product_id INTEGER REFERENCES products(id),
+    supplier_id INTEGER,
+    qty REAL DEFAULT 1,
+    unit_price REAL,
+    interval TEXT DEFAULT 'monthly',
+    next_delivery TEXT,
+    status TEXT DEFAULT 'active',
+    deliveries INTEGER DEFAULT 1,
     created_at TEXT
 );
 

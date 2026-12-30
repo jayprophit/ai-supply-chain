@@ -270,7 +270,7 @@
     ASCM.openSheet({ title: title, sub: sub, body, actions });
   }
 
-  const CT_LABEL = { materials: "Materials", retail: "Retail", food: "Food", digital: "Digital", labour: "Labour", transport: "Transport" };
+  const CT_LABEL = { materials: "Materials", retail: "Retail", food: "Food", digital: "Digital", labour: "Labour", transport: "Transport", rental: "Rental", subscription: "Subscription" };
   const SO_LABEL = { sourcing: "Sourcing", in_progress: "In progress", fulfilled: "Fulfilled", cancelled: "Cancelled" };
 
   function newSalesOrderSheet() {
@@ -496,6 +496,37 @@
           return;
         }
         case "labour-trade": state.sub.labourTrade = el.dataset.trade; renderContent(); return;
+        case "return-rental": {
+          const restore = busy(el, "Returning");
+          try {
+            const res = await apiPost("/rental-agreements/" + el.dataset.id + "/return", {});
+            if (!res || res.ok === false) { restore(); toast((res && res.message) || "Could not return", "error"); return; }
+            toast(res.agreement.code + " returned — deposit refund " + gbp0(res.deposit_refund) + (res.late_fee > 0 ? " · late fee " + gbp0(res.late_fee) : ""), "success");
+            await loadCurrent(false);
+          } catch (err) { restore(); handleError(err); }
+          return;
+        }
+        case "sub-deliver": {
+          const restore = busy(el, "Delivering");
+          try {
+            const res = await apiPost("/subscriptions/" + el.dataset.id + "/deliver", {});
+            if (!res || res.ok === false) { restore(); toast((res && res.message) || "Could not deliver", "error"); return; }
+            if (res.pending_approval) toast(res.subscription.code + " next delivery needs approval", "info");
+            else toast(res.subscription.code + " delivery #" + res.subscription.deliveries + " scheduled — next " + fmtDate(res.next_delivery), "success");
+            await loadCurrent(false);
+          } catch (err) { restore(); handleError(err); }
+          return;
+        }
+        case "sub-action": {
+          const restore = busy(el, "Working");
+          try {
+            const res = await apiPost("/subscriptions/" + el.dataset.id + "/status", { action: el.dataset.op });
+            if (!res || res.ok === false) { restore(); toast((res && res.message) || "Could not update", "error"); return; }
+            toast(res.subscription.code + " " + res.subscription.status, "info");
+            await loadCurrent(false);
+          } catch (err) { restore(); handleError(err); }
+          return;
+        }
         case "print-report": window.print(); return;
       }
     } catch (err) { handleError(err); }

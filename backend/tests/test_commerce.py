@@ -41,7 +41,7 @@ class CommerceBase(unittest.TestCase):
 
 class CommerceCatalogueTests(CommerceBase):
     def test_reference_data(self):
-        self.assertEqual(len(self.s.list_channels()), 10)
+        self.assertEqual(len(self.s.list_channels()), 12)
         self.assertEqual(len(self.s.list_workers()), 8)
         self.assertEqual(len(self.s.list_delivery_services()), 8)
         self.assertEqual(len(self.s.list_marketplace_offers()), 13)

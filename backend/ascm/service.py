@@ -226,7 +226,7 @@ class SupplyChainService(CommerceMixin):
                 reason = "Offer has expired"
             elif qscore < min_quality:
                 reason = f"Quality {qscore:.2f} below minimum {min_quality:.2f}"
-            elif float(o["stock_qty"]) < qty:
+            elif float(o["stock_qty"]) < qty and product.get("commerce_type") not in ("rental", "subscription"):
                 reason = f"Insufficient stock ({float(o['stock_qty']):g} {cp['unit']} available)"
             elif product.get("cold_chain") and not o.get("cold_chain"):
                 reason = "Cold-chain capability required"
@@ -1422,7 +1422,7 @@ class SupplyChainService(CommerceMixin):
             maturity[row["maturity"]] = maturity.get(row["maturity"], 0) + 1
         return {
             "system": "AI Supply Chain Management System",
-            "version": "1.2.0",
+            "version": "1.3.0",
             "generated_at": engines.now_iso(),
             "stats": {
                 "suppliers": q1(self.conn, "SELECT COUNT(*) AS c FROM suppliers")["c"],
@@ -1460,6 +1460,8 @@ class SupplyChainService(CommerceMixin):
                 "GET /api/sales-orders", "GET /api/sales-orders/{id}", "POST /api/sales-orders",
                 "POST /api/sales-orders/{id}/fulfil", "POST /api/workers/{id}/book", "POST /api/workers/{id}/release",
                 "GET /api/market/signals", "GET /api/market/advice",
+                "GET /api/rental-agreements", "POST /api/rental-agreements/{id}/return",
+                "GET /api/subscriptions", "POST /api/subscriptions/{id}/status", "POST /api/subscriptions/{id}/deliver",
             ],
             "maturity_labels": {
                 "production": "Production ready", "beta": "Beta", "experimental": "Experimental",

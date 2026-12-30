@@ -140,6 +140,10 @@ class Api:
                 return 200, {"ok": True, "data": data}
             if seg == ["sales-orders"]:
                 return 200, {"ok": True, "data": svc.list_sales_orders()}
+            if seg == ["rental-agreements"]:
+                return 200, {"ok": True, "data": svc.list_rental_agreements()}
+            if seg == ["subscriptions"]:
+                return 200, {"ok": True, "data": svc.list_subscriptions()}
             if len(seg) == 2 and seg[0] == "sales-orders":
                 d = svc._sales_order_detail(self._int(seg[1]))
                 if not d:
@@ -192,6 +196,12 @@ class Api:
                 return 200, svc.book_worker(self._int(seg[1]), body)
             if len(seg) == 3 and seg[0] == "workers" and seg[2] == "release":
                 return 200, svc.release_worker(self._int(seg[1]))
+            if len(seg) == 3 and seg[0] == "rental-agreements" and seg[2] == "return":
+                return 200, svc.return_rental(self._int(seg[1]), body)
+            if len(seg) == 3 and seg[0] == "subscriptions" and seg[2] == "status":
+                return 200, svc.subscription_action(self._int(seg[1]), body)
+            if len(seg) == 3 and seg[0] == "subscriptions" and seg[2] == "deliver":
+                return 200, svc.deliver_subscription(self._int(seg[1]))
             return 404, {"ok": False, "error": "Endpoint not found"}
 
         return 405, {"ok": False, "error": "Method not allowed"}

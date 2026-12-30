@@ -8,6 +8,7 @@
   const SHELF = (product, days) => product.shelf_life_days !== null && product.shelf_life_days !== undefined && days > Math.max(0, Number(product.shelf_life_days) - 1);
 
   function parseWorker(w) { return Object.assign({}, w, { skills: U.jl(w.skills, []), certifications: U.jl(w.certifications, []) }); }
+  function snap_obj_for(opt) { const o = {}; ["id", "source", "title", "provider", "subtitle", "unit_price", "total_cost", "eta_days", "badges", "detail", "score", "score_components"].forEach((k) => { if (opt[k] !== undefined) o[k] = opt[k]; }); return o; }
   function todayStr() { return U.todayUTC().toISOString().slice(0, 10); }
   function plusDaysISO(n) { return U.addDaysISO(n); }
   function addDaysStr(days) { return plusDaysISO(days); }
@@ -104,7 +105,9 @@
       workers: { total: workers.length, available: workers.filter((w) => w.available).length },
       delivery_services: this.t("delivery_services").filter((d) => d.available).length,
       sales_orders: { total: so.length, open: so.filter((o) => ["sourcing", "in_progress"].includes(o.status)).length },
-      bookings: this.t("labour_bookings").length
+      bookings: this.t("labour_bookings").length,
+      rental_agreements: { total: this.t("rental_agreements").length, active: this.t("rental_agreements").filter((r) => r.status === "active").length },
+      subscriptions: { total: this.t("subscriptions").length, active: this.t("subscriptions").filter((s) => s.status === "active").length }
     };
   };
 
@@ -133,7 +136,7 @@
     const options = [];
     const add = (o) => { if (o.eligible === undefined) o.eligible = true; if (o.excluded_reason === undefined) o.excluded_reason = null; options.push(o); };
 
-    if (!["labour", "transport"].includes(ct) && !product.instant) {
+    if (!["labour", "transport", "rental", "subscription"].includes(ct) && !product.instant) {
       const pickup = !!(channel && ["pos_local", "trade_counter"].includes(channel.kind));
       for (const i of this.t("inventory").filter((x) => Number(x.product_id) === Number(product.id))) {
         const available = U.num(i.on_hand) - U.num(i.reserved);
@@ -156,9 +159,28 @@
 
     const cands = this.candidateSet(product, qty, requiredBy || null, lat, lon, 0, false, null);
     const supC = cands.filter((c) => c.source === "supplier").slice().sort((a, b) => (a.excluded_reason ? 1 : 0) - (b.excluded_reason ? 1 : 0) || a.landed.total - b.landed.total);
+    const rentalSpec = ct === "rental" ? (U.jl(product.spec, {}) || {}) : {};
+    const subSpec = ct === "subscription" ? (U.jl(product.spec, {}) || {}) : {};
+    const addDaysFrom = (iso, n) => { const d = new Date(iso + "T00:00:00Z"); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
     for (const c of supC.slice(0, 3)) {
       const landed = c.landed, eligible = !c.excluded_reason;
-      add({ id: "supplier-" + c.offer_id, source: "supplier", title: "Order from " + c.supplier.name, provider: c.supplier.name, subtitle: "Purchase order · ETA " + c.eta_days + "d", unit_price: U.rnd(landed.landed_unit, 2), goods_cost: landed.goods, delivery_cost: landed.delivery, fees: U.rnd(landed.total - landed.goods - landed.delivery, 2), total_cost: landed.total, eta_days: c.eta_days, eligible, excluded_reason: c.excluded_reason || null, rating: U.num(c.supplier.rating, 4.3), risk: U.num(c.supplier.risk_score, 0.1), sustainability: U.num(c.supplier.sustainability, 0.5), co2_kg: U.co2(c.distance_km || 15, "Van"), badges: ["Supplier"].concat(c.offer.cold_chain ? ["Cold chain"] : []), detail: { supplier_id: c.supplier_id, offer_id: c.offer_id, landed, eta_days: c.eta_days, match: c.match_level } });
+      const baseOpt = { unit_price: U.rnd(landed.landed_unit, 2), goods_cost: landed.goods, delivery_cost: landed.delivery, fees: U.rnd(landed.total - landed.goods - landed.delivery, 2), total_cost: landed.total, eta_days: c.eta_days, eligible, excluded_reason: c.excluded_reason || null, rating: U.num(c.supplier.rating, 4.3), risk: U.num(c.supplier.risk_score, 0.1), sustainability: U.num(c.supplier.sustainability, 0.5), co2_kg: U.co2(c.distance_km || 15, "Van") };
+      if (ct === "rental") {
+        const rateUnit = rentalSpec.hire_unit || product.unit;
+        const deposit = U.num(rentalSpec.deposit), lateFee = U.num(rentalSpec.late_fee_per_day);
+        const startIso = addDaysStr(1);
+        const days = Math.max(1, Math.round(qty)) * (rateUnit === "day" ? 1 : 7);
+        const retIso = addDaysFrom(startIso, days);
+        add(Object.assign({ id: "rental-" + c.offer_id, source: "rental", title: "Hire from " + c.supplier.name, provider: c.supplier.name, subtitle: qty + " " + rateUnit + "(s) · deposit £" + deposit.toFixed(0) + " refundable · late fee £" + lateFee.toFixed(0) + "/" + rateUnit + " · due back " + retIso, badges: ["Rental", "Refundable deposit"].concat(c.offer.cold_chain ? ["Cold chain"] : []), detail: { supplier_id: c.supplier_id, offer_id: c.offer_id, landed, eta_days: c.eta_days, match: c.match_level, period_units: qty, rate_unit: rateUnit, deposit, late_fee_per_day: lateFee, start_date: startIso, return_date: retIso } }, baseOpt));
+        continue;
+      }
+      if (ct === "subscription") {
+        const interval = subSpec.interval || "monthly";
+        const ivTitle = String(interval).charAt(0).toUpperCase() + String(interval).slice(1);
+        add(Object.assign({ id: "sub-" + c.offer_id, source: "subscription", title: "Subscribe via " + c.supplier.name, provider: c.supplier.name, subtitle: ivTitle + " delivery · " + qty + " × " + product.unit + " per delivery · £" + landed.total.toFixed(2) + " per delivery", badges: ["Subscription", ivTitle], detail: { supplier_id: c.supplier_id, offer_id: c.offer_id, landed, eta_days: c.eta_days, match: c.match_level, interval, qty_per_delivery: qty } }, baseOpt));
+        continue;
+      }
+      add(Object.assign({ id: "supplier-" + c.offer_id, source: "supplier", title: "Order from " + c.supplier.name, provider: c.supplier.name, subtitle: "Purchase order · ETA " + c.eta_days + "d", badges: ["Supplier"].concat(c.offer.cold_chain ? ["Cold chain"] : []), detail: { supplier_id: c.supplier_id, offer_id: c.offer_id, landed, eta_days: c.eta_days, match: c.match_level } }, baseOpt));
       if (eligible && ["retail", "materials", "food"].includes(ct) && !product.instant) {
         if (product.cold_chain && !c.offer.cold_chain) continue;
         const dsFee = 3.5;
@@ -327,6 +349,63 @@
         status = "scheduled"; ref = ship.tracking_no; etaDate = ship.eta;
       }
       cost = U.rnd(U.num(opt.total_cost));
+    } else if (source === "rental" || source === "subscription") {
+      const sup = this.supplierRow(detail.supplier_id);
+      const offer = this.t("offers").find((o) => Number(o.id) === Number(detail.offer_id));
+      if (!sup || !offer) return { item_id: it.id, ok: false, message: "Supplier offer unavailable", cost: 0, status: "sourcing" };
+      const landed = U.landedCost(offer, sup, qty, null);
+      const total = U.rnd(landed.total, 2);
+      const breakdown = Object.assign({}, landed, { total, source });
+      const pol = U.evaluatePolicy(total, sup, "EXACT", this.policyMap(), this.todaySpend());
+      if (pol.decision === "BLOCKED") return { item_id: it.id, ok: false, message: "Blocked by policy: " + pol.reasons.join("; "), cost: 0, status: "sourcing" };
+      const po = this.nextPo(), ste = pol.decision === "AUTO_APPROVED" ? "approved" : "pending_approval";
+      const spec = U.jl(product.spec, {}) || {};
+      const year = new Date().getFullYear();
+      const addDaysFrom = (iso, n) => { const d = new Date(iso + "T00:00:00Z"); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+      let orderId, ref, etaDate, status;
+      if (source === "rental") {
+        const rateUnit = spec.hire_unit || product.unit;
+        const startIso = addDaysStr(1);
+        const days = Math.max(1, Math.round(qty)) * (rateUnit === "day" ? 1 : 7);
+        const ret = addDaysFrom(startIso, days);
+        const deposit = U.rnd(U.num(spec.deposit), 2);
+        orderId = this.nextId("orders");
+        this.t("orders").push({ id: orderId, po_number: po, rfq_id: null, bid_id: null, requirement_id: null, project_id: null, supplier_id: sup.id, product_id: product.id, qty, unit_price: offer.unit_price, landed_cost: total, landed_breakdown: JSON.stringify(breakdown), match_level: "EXACT", status: ste, approval_required: ste === "pending_approval" ? 1 : 0, approved_by: ste === "approved" ? "policy: auto-approved" : null, created_at: now, eta: startIso, received_at: null, notes: "Rental hire for " + so.code + " — " + qty + " " + rateUnit + "(s), due back " + ret });
+        const nextId = this.nextId("rental_agreements");
+        const raCode = "RA-" + year + "-" + String(nextId).padStart(4, "0");
+        const raId = this.nextId("rental_agreements");
+        this.t("rental_agreements").push({ id: raId, code: raCode, sales_order_id: so.id, product_id: product.id, supplier_id: sup.id, customer_name: so.customer_name, qty, rate_unit: rateUnit, rate: U.rnd(U.num(it.unit_price), 2), deposit, start_date: startIso, return_date: ret, status: ste === "approved" ? "active" : "pending_approval", late_fee: 0, created_at: now, returned_at: null });
+        if (ste === "approved") {
+          const ship = this._createSalesShipment(so, product, opt, "Hire delivery", sup.city, String(sup.name).split(" ")[0] + " Hire", 1, false, startIso, qty);
+          ref = raCode + " · " + po + " · " + ship.tracking_no; status = "scheduled";
+        } else {
+          this.t("approvals").push({ id: this.nextId("approvals"), order_id: orderId, reason: pol.reasons.join("; "), status: "pending", requested_by: "Rental agent", decided_by: null, decided_at: null, notes: null, created_at: now });
+          ref = raCode + " · " + po; status = "awaiting_approval";
+        }
+        etaDate = ret;
+        this.event("RentalBooked", "rental", raId, raCode + (ste === "approved" ? " active" : " pending approval") + " — " + product.name + " for " + qty + " " + rateUnit + "(s), due back " + ret + ", deposit " + U.gbp(deposit) + ".", ste === "approved" ? "info" : "warning");
+      } else {
+        const interval = spec.interval || "monthly";
+        const etaIso = addDaysStr(U.num(breakdown.eta_days));
+        orderId = this.nextId("orders");
+        this.t("orders").push({ id: orderId, po_number: po, rfq_id: null, bid_id: null, requirement_id: null, project_id: null, supplier_id: sup.id, product_id: product.id, qty, unit_price: offer.unit_price, landed_cost: total, landed_breakdown: JSON.stringify(breakdown), match_level: "EXACT", status: ste, approval_required: ste === "pending_approval" ? 1 : 0, approved_by: ste === "approved" ? "policy: auto-approved" : null, created_at: now, eta: etaIso, received_at: null, notes: "Subscription first delivery for " + so.code + " — " + product.name });
+        const subId = this.nextId("subscriptions");
+        const subCode = "SUB-" + year + "-" + String(subId).padStart(4, "0");
+        this.t("subscriptions").push({ id: subId, code: subCode, sales_order_id: so.id, customer_name: so.customer_name, product_id: product.id, supplier_id: sup.id, qty, unit_price: U.rnd(U.num(it.unit_price), 2), interval, next_delivery: etaIso, status: ste === "approved" ? "active" : "pending_approval", deliveries: 1, created_at: now });
+        if (ste === "approved") {
+          const ship = this._createSalesShipment(so, product, opt, "Van", sup.city, String(sup.name).split(" ")[0] + " Fleet", U.num(breakdown.eta_days), false, null, qty);
+          ref = subCode + " · " + po + " · " + ship.tracking_no; status = "scheduled";
+        } else {
+          this.t("approvals").push({ id: this.nextId("approvals"), order_id: orderId, reason: pol.reasons.join("; "), status: "pending", requested_by: "Subscription agent", decided_by: null, decided_at: null, notes: null, created_at: now });
+          ref = subCode + " · " + po; status = "awaiting_approval";
+        }
+        etaDate = etaIso;
+        this.event("SubscriptionCreated", "subscription", subId, subCode + (ste === "approved" ? " active" : " pending approval") + " — " + product.name + " for " + so.customer_name + ", " + interval + ", next delivery " + etaIso + ".", ste === "approved" ? "info" : "warning");
+      }
+      cost = total;
+      const row0 = this.t("sales_order_items").find((x) => Number(x.id) === Number(it.id));
+      if (row0) Object.assign(row0, { status: status === "awaiting_approval" ? "awaiting_approval" : "scheduled", option_source: source, option_title: opt.title, cost: U.rnd(cost), option: JSON.stringify(snap_obj_for(opt)), ref });
+      return { item_id: it.id, ok: true, status: row0 ? row0.status : status, source, title: opt.title, cost: U.rnd(cost), ref, eta: etaDate };
     } else if (["supplier", "dropship"].includes(source)) {
       const sup = this.supplierRow(detail.supplier_id);
       const offer = this.t("offers").find((o) => Number(o.id) === Number(detail.offer_id));
@@ -582,6 +661,70 @@
     return { ok: true, worker: this.listWorkers().find((x) => x.id === w.id) };
   };
 
+  /* ---------------- rentals & subscriptions ---------------- */
+  proto.listRentalAgreements = function () {
+    return this.t("rental_agreements").map((r) => { const p = this.product(r.product_id) || {}, s = this.supplierRow(r.supplier_id) || {}; return Object.assign({}, r, { product_name: p.name, unit: p.unit, product_spec: p.spec, supplier_name: s.name }); }).sort((a, b) => (({ active: 0, pending_approval: 1 }[a.status] !== undefined ? { active: 0, pending_approval: 1 }[a.status] : 2) - ({ active: 0, pending_approval: 1 }[b.status] !== undefined ? { active: 0, pending_approval: 1 }[b.status] : 2)) || String(a.return_date).localeCompare(String(b.return_date)));
+  };
+  proto.returnRental = function (id, body) {
+    body = body || {};
+    const r = this.t("rental_agreements").find((x) => Number(x.id) === Number(id));
+    if (!r) throw new Error("Unknown rental agreement");
+    if (r.status === "returned") return { ok: false, message: "Rental agreement is already returned" };
+    const today = U.todayUTC();
+    const due = U.parseDate(r.return_date);
+    const daysLate = due ? Math.max(0, Math.round((today - due) / 86400000)) : 0;
+    const p = this.product(r.product_id) || {}; const spec = U.jl(p.spec, {}) || {};
+    const perDay = U.num(spec.late_fee_per_day), lateFee = U.rnd(perDay * daysLate, 2);
+    const damage = U.rnd(Math.max(0, U.num(body.damage_fee)), 2);
+    const deposit = U.num(r.deposit);
+    const refund = U.rnd(Math.max(0, deposit - lateFee - damage), 2);
+    Object.assign(r, { status: "returned", late_fee: U.rnd(lateFee + damage, 2), returned_at: U.nowISO() });
+    this.event("RentalReturned", "rental", r.id, r.code + " returned — " + daysLate + " day(s) late, late fee " + U.gbp(lateFee) + ", deposit refund " + U.gbp(refund) + ".", daysLate === 0 ? "success" : "warning");
+    this.audit("hire", "rental.return", "rental", r.id, r.code);
+    return { ok: true, agreement: this.listRentalAgreements().find((x) => x.id === r.id), days_late: daysLate, late_fee: lateFee, damage_fee: damage, deposit, deposit_refund: refund };
+  };
+  proto.listSubscriptions = function () {
+    return this.t("subscriptions").map((s) => { const p = this.product(s.product_id) || {}, sup = this.supplierRow(s.supplier_id) || {}; return Object.assign({}, s, { product_name: p.name, unit: p.unit, product_spec: p.spec, supplier_name: sup.name }); }).sort((a, b) => (({ active: 0, paused: 1 }[a.status] !== undefined ? { active: 0, paused: 1 }[a.status] : 2) - ({ active: 0, paused: 1 }[b.status] !== undefined ? { active: 0, paused: 1 }[b.status] : 2)) || String(a.next_delivery).localeCompare(String(b.next_delivery)));
+  };
+  proto.subscriptionAction = function (id, body) {
+    const action = String((body || {}).action || "").toLowerCase();
+    const s = this.t("subscriptions").find((x) => Number(x.id) === Number(id));
+    if (!s) throw new Error("Unknown subscription");
+    if (!["pause", "resume", "cancel"].includes(action)) throw new Error("action must be pause, resume or cancel");
+    if (action === "cancel" && s.status === "cancelled") return { ok: false, message: "Subscription is already cancelled" };
+    s.status = { pause: "paused", resume: "active", cancel: "cancelled" }[action];
+    this.event({ pause: "SubscriptionPaused", resume: "SubscriptionResumed", cancel: "SubscriptionCancelled" }[action], "subscription", s.id, s.code + " " + s.status + ".", "info");
+    this.audit("subscriptions", "subscription." + action, "subscription", s.id, s.code);
+    return { ok: true, subscription: this.listSubscriptions().find((x) => x.id === s.id) };
+  };
+  proto.deliverSubscription = function (id) {
+    const s = this.t("subscriptions").find((x) => Number(x.id) === Number(id));
+    if (!s) throw new Error("Unknown subscription");
+    if (s.status !== "active") return { ok: false, message: "Subscription is " + s.status + " — resume it before delivering" };
+    const product = this.product(s.product_id);
+    const offer = this.t("offers").filter((o) => Number(o.supplier_id) === Number(s.supplier_id) && Number(o.product_id) === Number(product.id)).sort((a, b) => a.unit_price - b.unit_price)[0];
+    const sup = this.supplierRow(s.supplier_id);
+    if (!offer || !sup) throw new Error("Subscription supplier offer missing");
+    const qty = U.num(s.qty, 1), landed = U.landedCost(offer, sup, qty, null), total = U.rnd(landed.total, 2);
+    const pol = U.evaluatePolicy(total, sup, "EXACT", this.policyMap(), this.todaySpend());
+    if (pol.decision === "BLOCKED") return { ok: false, message: "Blocked by policy: " + pol.reasons.join("; ") };
+    const po = this.nextPo(), ste = pol.decision === "AUTO_APPROVED" ? "approved" : "pending_approval", eta = U.nowISO().slice(0, 10);
+    const orderId = this.nextId("orders");
+    this.t("orders").push({ id: orderId, po_number: po, rfq_id: null, bid_id: null, requirement_id: null, project_id: null, supplier_id: sup.id, product_id: product.id, qty, unit_price: offer.unit_price, landed_cost: total, landed_breakdown: JSON.stringify(landed), match_level: "EXACT", status: ste, approval_required: ste === "pending_approval" ? 1 : 0, approved_by: ste === "approved" ? "policy: auto-approved" : null, created_at: U.nowISO(), eta, received_at: null, notes: "Subscription delivery for " + s.code + " — " + product.name });
+    if (ste === "pending_approval") {
+      this.t("approvals").push({ id: this.nextId("approvals"), order_id: orderId, reason: pol.reasons.join("; "), status: "pending", requested_by: "Subscription agent", decided_by: null, decided_at: null, notes: null, created_at: U.nowISO() });
+      return { ok: true, pending_approval: true, subscription: this.listSubscriptions().find((x) => x.id === s.id), order: this.t("orders").find((o) => o.id === orderId) };
+    }
+    const days = ({ weekly: 7, fortnightly: 14, monthly: 30, quarterly: 90 })[s.interval || "monthly"] || 30;
+    const nxt = addDaysStr(days);
+    s.deliveries = U.num(s.deliveries) + 1; s.next_delivery = nxt;
+    const shipId = this.nextId("shipments");
+    this.t("shipments").push({ id: shipId, tracking_no: "SUB-" + String(s.id).padStart(4, "0") + "-" + (100 + Math.floor(Math.random() * 900)), order_id: orderId, supplier_id: sup.id, project_id: null, carrier: String(sup.name).split(" ")[0] + " Fleet", mode: "Van", origin: sup.city, destination: s.customer_name, status: "scheduled", distance_km: 14, weight_kg: Math.max(0.5, U.rnd(qty * 2, 1)), cost: U.rnd(U.num(landed.delivery)), co2_kg: U.co2(14, "Van"), progress: 0, eta, delay_reason: null, created_at: U.nowISO() });
+    this.event("SubscriptionDelivered", "subscription", s.id, s.code + " delivery #" + s.deliveries + " scheduled for " + eta + "; next delivery " + nxt + ".", "success");
+    this.audit("subscriptions", "subscription.deliver", "subscription", s.id, s.code);
+    return { ok: true, pending_approval: false, subscription: this.listSubscriptions().find((x) => x.id === s.id), order: this.t("orders").find((o) => o.id === orderId), shipment_id: shipId, next_delivery: nxt };
+  };
+
   /* ---------------- route wrappers ---------------- */
   const origGet = proto.get, origPost = proto.post;
   proto.get = async function (path, query) {
@@ -603,6 +746,8 @@
       return { ok: true, data: this.fulfilmentOptions(Number(q.product_id), Number(q.qty || 1), q.channel_id ? Number(q.channel_id) : null, q.required_by || null, q.lat, q.lon) };
     }
     if (u[0] === "sales-orders" && u.length === 1) return { ok: true, data: this.listSalesOrders() };
+    if (u[0] === "rental-agreements" && u.length === 1) return { ok: true, data: this.listRentalAgreements() };
+    if (u[0] === "subscriptions" && u.length === 1) return { ok: true, data: this.listSubscriptions() };
     if (u[0] === "sales-orders" && u.length === 2) { const d = this.salesOrderDetail(Number(u[1])); if (!d) throw new Error("Sales order not found"); return { ok: true, data: d }; }
     return origGet.call(this, path, query);
   };
@@ -613,6 +758,9 @@
     if (u[0] === "sales-orders" && u[2] === "fulfil") return this.fulfilSalesOrder(Number(u[1]), b);
     if (u[0] === "workers" && u[2] === "book") return this.bookWorker(Number(u[1]), b);
     if (u[0] === "workers" && u[2] === "release") return this.releaseWorker(Number(u[1]));
+    if (u[0] === "rental-agreements" && u[2] === "return") return this.returnRental(Number(u[1]), b);
+    if (u[0] === "subscriptions" && u[2] === "status") return this.subscriptionAction(Number(u[1]), b);
+    if (u[0] === "subscriptions" && u[2] === "deliver") return this.deliverSubscription(Number(u[1]));
     return origPost.call(this, path, body);
   };
 })();

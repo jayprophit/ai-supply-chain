@@ -128,7 +128,7 @@ class LiveServerTests(unittest.TestCase):
         status, ctype, body = self._request("/api/overview")
         self.assertEqual(status, 200)
         self.assertIn("application/json", ctype)
-        self.assertEqual(json.loads(body)["data"]["kpis"]["suppliers"], 19)
+        self.assertEqual(json.loads(body)["data"]["kpis"]["suppliers"], 21)
 
     def test_http_post_roundtrip(self):
         status, _, body = self._request("/api/policies", "POST", {"key": "auto_approve_limit", "value": "300"})

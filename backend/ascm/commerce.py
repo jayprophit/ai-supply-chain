@@ -264,6 +264,114 @@ class CommerceMixin:
         out["generated_at"] = engines.now_iso()
         return out
 
+    _INTERVAL_DAYS = {"weekly": 7, "fortnightly": 14, "monthly": 30, "quarterly": 90}
+
+    def list_rental_agreements(self):
+        return q(self.conn, """
+            SELECT r.*, p.name AS product_name, p.unit, p.spec AS product_spec, s.name AS supplier_name
+            FROM rental_agreements r JOIN products p ON p.id = r.product_id
+            LEFT JOIN suppliers s ON s.id = r.supplier_id
+            ORDER BY CASE r.status WHEN 'active' THEN 0 WHEN 'pending_approval' THEN 1 ELSE 2 END, r.return_date""")
+
+    def return_rental(self, rental_id, body=None):
+        body = body or {}
+        r = q1(self.conn, "SELECT * FROM rental_agreements WHERE id=?", (rental_id,))
+        if not r:
+            raise ServiceError("Unknown rental agreement", 404)
+        if r["status"] == "returned":
+            return {"ok": False, "message": "Rental agreement is already returned"}
+        today = engines.today_date()
+        due = engines.parse_date(r["return_date"])
+        days_late = max(0, (today - due).days) if due else 0
+        spec = engines.jloads(self._product(r["product_id"]).get("spec"), {})
+        per_day = float(spec.get("late_fee_per_day") or 0)
+        late_fee = round(per_day * days_late, 2)
+        damage = round(max(0.0, float(body.get("damage_fee") or 0)), 2)
+        deposit = float(r["deposit"] or 0)
+        refund = round(max(0.0, deposit - late_fee - damage), 2)
+        execute(self.conn, "UPDATE rental_agreements SET status='returned', late_fee=?, returned_at=? WHERE id=?",
+                (round(late_fee + damage, 2), engines.now_iso(), rental_id))
+        self._event("RentalReturned", "rental", rental_id,
+                    f"{r['code']} returned — {days_late} day(s) late, late fee £{late_fee:,.2f}, deposit refund £{refund:,.2f}.",
+                    "success" if days_late == 0 else "warning")
+        self._audit("hire", "rental.return", "rental", rental_id, r["code"])
+        out = next((x for x in self.list_rental_agreements() if x["id"] == rental_id), None)
+        return {"ok": True, "agreement": out, "days_late": days_late, "late_fee": late_fee,
+                "damage_fee": damage, "deposit": deposit, "deposit_refund": refund}
+
+    def list_subscriptions(self):
+        return q(self.conn, """
+            SELECT s.*, p.name AS product_name, p.unit, p.spec AS product_spec, sup.name AS supplier_name
+            FROM subscriptions s JOIN products p ON p.id = s.product_id
+            LEFT JOIN suppliers sup ON sup.id = s.supplier_id
+            ORDER BY CASE s.status WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, s.next_delivery""")
+
+    def subscription_action(self, sub_id, body):
+        action = str((body or {}).get("action") or "").lower()
+        s = q1(self.conn, "SELECT * FROM subscriptions WHERE id=?", (sub_id,))
+        if not s:
+            raise ServiceError("Unknown subscription", 404)
+        if action not in ("pause", "resume", "cancel"):
+            raise ServiceError("action must be pause, resume or cancel", 422)
+        if action == "cancel" and s["status"] == "cancelled":
+            return {"ok": False, "message": "Subscription is already cancelled"}
+        new_status = {"pause": "paused", "resume": "active", "cancel": "cancelled"}[action]
+        execute(self.conn, "UPDATE subscriptions SET status=? WHERE id=?", (new_status, sub_id))
+        ev = {"pause": "SubscriptionPaused", "resume": "SubscriptionResumed", "cancel": "SubscriptionCancelled"}[action]
+        self._event(ev, "subscription", sub_id, f"{s['code']} {new_status}.", "info")
+        self._audit("subscriptions", "subscription." + action, "subscription", sub_id, s["code"])
+        return {"ok": True, "subscription": next((x for x in self.list_subscriptions() if x["id"] == sub_id), None)}
+
+    def deliver_subscription(self, sub_id):
+        s = q1(self.conn, "SELECT * FROM subscriptions WHERE id=?", (sub_id,))
+        if not s:
+            raise ServiceError("Unknown subscription", 404)
+        if s["status"] != "active":
+            return {"ok": False, "message": f"Subscription is {s['status']} — resume it before delivering"}
+        product = self._product(s["product_id"])
+        offer = q1(self.conn, "SELECT * FROM offers WHERE supplier_id=? AND product_id=? ORDER BY unit_price LIMIT 1",
+                   (s["supplier_id"], product["id"]))
+        sup = q1(self.conn, "SELECT * FROM suppliers WHERE id=?", (s["supplier_id"],))
+        if not offer or not sup:
+            raise ServiceError("Subscription supplier offer missing", 409)
+        qty = float(s["qty"] or 1)
+        landed = engines.landed_cost(offer, sup, qty)
+        total = round(landed["total"], 2)
+        pol = engines.evaluate_policy(total, sup, "EXACT", self.policies(), today_spend=self._today_spend())
+        if pol["decision"] == "BLOCKED":
+            return {"ok": False, "message": "Blocked by policy: " + "; ".join(pol["reasons"])}
+        po = self._next_po()
+        ste = "approved" if pol["decision"] == "AUTO_APPROVED" else "pending_approval"
+        eta_iso = engines.now_iso()[:10]
+        order_id = insert(self.conn, "orders", dict(
+            po_number=po, rfq_id=None, bid_id=None, requirement_id=None, project_id=None, supplier_id=sup["id"],
+            product_id=product["id"], qty=qty, unit_price=offer["unit_price"], landed_cost=total,
+            landed_breakdown=json.dumps(dict(landed)), match_level="EXACT", status=ste,
+            approval_required=1 if ste == "pending_approval" else 0,
+            approved_by="policy: auto-approved" if ste == "approved" else None, created_at=engines.now_iso(),
+            eta=eta_iso, notes=f"Subscription delivery for {s['code']} — {product['name']}"))
+        if ste == "pending_approval":
+            self._approval_row(order_id, "; ".join(pol["reasons"]), "Subscription agent")
+            return {"ok": True, "pending_approval": True, "subscription": next((x for x in self.list_subscriptions() if x["id"] == sub_id), None),
+                    "order": q1(self.conn, "SELECT * FROM orders WHERE id=?", (order_id,))}
+        days = self._INTERVAL_DAYS.get(s["interval"] or "monthly", 30)
+        nxt = (engines.now_dt() + timedelta(days=days)).date().isoformat()
+        execute(self.conn, "UPDATE subscriptions SET deliveries = COALESCE(deliveries,0) + 1, next_delivery=? WHERE id=?", (nxt, sub_id))
+        ship_id = insert(self.conn, "shipments", dict(
+            tracking_no=f"SUB-{sub_id:04d}-{self.random.randint(100, 999)}", order_id=order_id,
+            supplier_id=sup["id"], project_id=None, carrier=f"{str(sup['name']).split()[0]} Fleet", mode="Van",
+            origin=sup["city"], destination=s["customer_name"], status="scheduled", distance_km=14.0,
+            weight_kg=max(0.5, round(qty * 2.0, 1)), cost=round(float(landed.get("delivery") or 0), 2),
+            co2_kg=engines.estimate_co2(14.0, "Van"), progress=0.0, eta=eta_iso, delay_reason=None,
+            created_at=engines.now_iso()))
+        self._event("SubscriptionDelivered", "subscription", sub_id,
+                    f"{s['code']} delivery #{int(s['deliveries'] or 0) + 1} scheduled for {eta_iso}; next delivery {nxt}.", "success")
+        self._audit("subscriptions", "subscription.deliver", "subscription", sub_id, s["code"])
+        return {"ok": True, "pending_approval": False,
+                "subscription": next((x for x in self.list_subscriptions() if x["id"] == sub_id), None),
+                "order": q1(self.conn, "SELECT * FROM orders WHERE id=?", (order_id,)),
+                "shipment_id": ship_id, "next_delivery": nxt}
+
     def commerce_summary(self):
         prod_rows = q(self.conn, "SELECT * FROM products")
         by_type: dict[str, int] = {}
@@ -285,6 +393,14 @@ class CommerceMixin:
                 "open": q1(self.conn, "SELECT COUNT(*) AS c FROM sales_orders WHERE status IN ('sourcing','in_progress')")["c"],
             },
             "bookings": q1(self.conn, "SELECT COUNT(*) AS c FROM labour_bookings")["c"],
+            "rental_agreements": {
+                "total": q1(self.conn, "SELECT COUNT(*) AS c FROM rental_agreements")["c"],
+                "active": q1(self.conn, "SELECT COUNT(*) AS c FROM rental_agreements WHERE status='active'")["c"],
+            },
+            "subscriptions": {
+                "total": q1(self.conn, "SELECT COUNT(*) AS c FROM subscriptions")["c"],
+                "active": q1(self.conn, "SELECT COUNT(*) AS c FROM subscriptions WHERE status='active'")["c"],
+            },
         }
 
     # ------------------------------------------------------------------ #
@@ -331,7 +447,7 @@ class CommerceMixin:
             options.append(opt)
 
         # 1) Stock in a warehouse -------------------------------------------------
-        if ct not in ("labour", "transport") and not product.get("instant"):
+        if ct not in ("labour", "transport", "rental", "subscription") and not product.get("instant"):
             pickup = bool(channel and channel.get("kind") in ("pos_local", "trade_counter"))
             for i in q(self.conn, "SELECT * FROM inventory WHERE product_id=?", (product["id"],)):
                 available = float(i["on_hand"]) - float(i["reserved"])
@@ -364,19 +480,60 @@ class CommerceMixin:
         cands = self._candidate_set(product, qty, required_by, lat, lon, 0.0, allow_substitutes=False)
         sup_c = sorted([c for c in cands if c.get("source") == "supplier"],
                        key=lambda c: (c.get("excluded_reason") is not None, c["landed"]["total"]))
+        rental_spec = engines.jloads(product.get("spec"), {}) if ct == "rental" else {}
+        sub_spec = engines.jloads(product.get("spec"), {}) if ct == "subscription" else {}
         for c in sup_c[:3]:
             landed = c["landed"]
             eligible = not c.get("excluded_reason")
-            add({
-                "id": f"supplier-{c['offer_id']}", "source": "supplier",
-                "title": f"Order from {c['supplier']['name']}",
-                "provider": c["supplier"]["name"], "subtitle": f"Purchase order · ETA {c['eta_days']}d",
+            base_opt = {
                 "unit_price": round(landed["landed_unit"], 2), "goods_cost": landed["goods"],
                 "delivery_cost": landed["delivery"], "fees": round(landed["total"] - landed["goods"] - landed["delivery"], 2),
                 "total_cost": landed["total"], "eta_days": c["eta_days"], "eligible": eligible,
                 "excluded_reason": c.get("excluded_reason"), "rating": c["supplier"].get("rating", 4.3),
                 "risk": c["supplier"].get("risk_score", 0.1), "sustainability": c["supplier"].get("sustainability", 0.5),
                 "co2_kg": engines.estimate_co2(c["distance_km"] or 15, "Van"),
+            }
+            if ct == "rental":
+                rate_unit = rental_spec.get("hire_unit") or product["unit"]
+                deposit = float(rental_spec.get("deposit") or 0)
+                late_fee = float(rental_spec.get("late_fee_per_day") or 0)
+                start_d = (today + timedelta(days=1))
+                days = max(1, int(round(qty))) * (1 if rate_unit == "day" else 7)
+                ret_d = start_d + timedelta(days=days)
+                opt = dict(base_opt)
+                opt.update({
+                    "id": f"rental-{c['offer_id']}", "source": "rental",
+                    "title": f"Hire from {c['supplier']['name']}",
+                    "provider": c["supplier"]["name"],
+                    "subtitle": f"{qty:g} {rate_unit}(s) · deposit £{deposit:,.0f} refundable · late fee £{late_fee:,.0f}/{rate_unit} · due back {ret_d.isoformat()}",
+                    "badges": ["Rental", "Refundable deposit"] + (["Cold chain"] if c["offer"].get("cold_chain") else []),
+                    "detail": {"supplier_id": c["supplier_id"], "offer_id": c["offer_id"], "landed": landed,
+                               "eta_days": c["eta_days"], "match": c["match_level"], "period_units": qty,
+                               "rate_unit": rate_unit, "deposit": deposit, "late_fee_per_day": late_fee,
+                               "start_date": start_d.isoformat(), "return_date": ret_d.isoformat()},
+                })
+                add(opt)
+                continue
+            if ct == "subscription":
+                interval = sub_spec.get("interval") or "monthly"
+                opt = dict(base_opt)
+                opt.update({
+                    "id": f"sub-{c['offer_id']}", "source": "subscription",
+                    "title": f"Subscribe via {c['supplier']['name']}",
+                    "provider": c["supplier"]["name"],
+                    "subtitle": f"{str(interval).title()} delivery · {qty:g} × {product['unit']} per delivery · £{landed['total']:,.2f} per delivery",
+                    "badges": ["Subscription", str(interval).title()],
+                    "detail": {"supplier_id": c["supplier_id"], "offer_id": c["offer_id"], "landed": landed,
+                               "eta_days": c["eta_days"], "match": c["match_level"], "interval": interval,
+                               "qty_per_delivery": qty},
+                })
+                add(opt)
+                continue
+            add({
+                "id": f"supplier-{c['offer_id']}", "source": "supplier",
+                "title": f"Order from {c['supplier']['name']}",
+                "provider": c["supplier"]["name"], "subtitle": f"Purchase order · ETA {c['eta_days']}d",
+                **base_opt,
                 "badges": ["Supplier"] + (["Cold chain"] if c["offer"].get("cold_chain") else []),
                 "detail": {"supplier_id": c["supplier_id"], "offer_id": c["offer_id"], "landed": landed,
                            "eta_days": c["eta_days"], "match": c["match_level"]},
@@ -656,6 +813,88 @@ class CommerceMixin:
                                                    f"{str(inv['warehouse']).split('—')[0].strip()} van", int(opt.get("eta_days") or 0), qty=qty)
                 status, ref, eta_date = "scheduled", ship["tracking_no"], ship["eta"]
             cost = round(float(opt.get("total_cost") or 0), 2)
+        elif source in ("rental", "subscription"):
+            sup = q1(self.conn, "SELECT * FROM suppliers WHERE id=?", (detail.get("supplier_id"),))
+            offer = q1(self.conn, "SELECT * FROM offers WHERE id=?", (detail.get("offer_id"),))
+            if not sup or not offer:
+                return {"item_id": it["id"], "ok": False, "message": "Supplier offer unavailable", "cost": 0.0, "status": "sourcing"}
+            landed = engines.landed_cost(offer, sup, qty)
+            total = round(landed["total"], 2)
+            breakdown = dict(landed)
+            breakdown["total"] = total
+            breakdown["source"] = source
+            pol = engines.evaluate_policy(total, sup, "EXACT", self.policies(), today_spend=self._today_spend())
+            if pol["decision"] == "BLOCKED":
+                return {"item_id": it["id"], "ok": False, "message": "Blocked by policy: " + "; ".join(pol["reasons"]), "cost": 0.0, "status": "sourcing"}
+            po = self._next_po()
+            ste = "approved" if pol["decision"] == "AUTO_APPROVED" else "pending_approval"
+            spec = engines.jloads(product.get("spec"), {})
+            if source == "rental":
+                rate_unit = spec.get("hire_unit") or product["unit"]
+                start_dt = engines.now_dt() + timedelta(days=1)
+                days = max(1, int(round(qty))) * (1 if rate_unit == "day" else 7)
+                ret = (start_dt + timedelta(days=days)).date().isoformat()
+                deposit = round(float(spec.get("deposit") or 0), 2)
+                start_iso = start_dt.date().isoformat()
+                order_id = insert(self.conn, "orders", dict(
+                    po_number=po, rfq_id=None, bid_id=None, requirement_id=None, project_id=None, supplier_id=sup["id"],
+                    product_id=product["id"], qty=qty, unit_price=offer["unit_price"], landed_cost=total,
+                    landed_breakdown=json.dumps(breakdown), match_level="EXACT", status=ste,
+                    approval_required=1 if ste == "pending_approval" else 0,
+                    approved_by="policy: auto-approved" if ste == "approved" else None, created_at=now, eta=start_iso,
+                    notes=f"Rental hire for {so['code']} — {qty:g} {rate_unit}(s), due back {ret}"))
+                next_id = (q1(self.conn, "SELECT COALESCE(MAX(id), 0) AS m FROM rental_agreements")["m"]) + 1
+                ra_code = f"RA-{engines.now_dt().year}-{next_id:04d}"
+                ra_id = insert(self.conn, "rental_agreements", dict(
+                    code=ra_code, sales_order_id=so["id"], product_id=product["id"], supplier_id=sup["id"],
+                    customer_name=so["customer_name"], qty=qty, rate_unit=rate_unit,
+                    rate=round(float(it["unit_price"]), 2), deposit=deposit, start_date=start_iso,
+                    return_date=ret, status="active" if ste == "approved" else "pending_approval",
+                    late_fee=0.0, created_at=now, returned_at=None))
+                if ste == "approved":
+                    ship = self._create_sales_shipment(so, product, opt, "Hire delivery", sup["city"],
+                                                       f"{str(sup['name']).split()[0]} Hire", 1, eta_date_override=start_iso, qty=qty)
+                    ref = f"{ra_code} · {po} · {ship['tracking_no']}"
+                    status = "scheduled"
+                else:
+                    self._approval_row(order_id, "; ".join(pol["reasons"]), "Rental agent")
+                    ref = f"{ra_code} · {po}"
+                    status = "awaiting_approval"
+                eta_date = ret
+                self._event("RentalBooked", "rental", ra_id,
+                            f"{ra_code} {'active' if ste == 'approved' else 'pending approval'} — {product['name']} for {qty:g} {rate_unit}(s), due back {ret}, deposit £{deposit:,.2f}.",
+                            "info" if ste == "approved" else "warning")
+            else:
+                interval = spec.get("interval") or "monthly"
+                eta_iso = (engines.now_dt() + timedelta(days=int(breakdown["eta_days"]))).date().isoformat()
+                order_id = insert(self.conn, "orders", dict(
+                    po_number=po, rfq_id=None, bid_id=None, requirement_id=None, project_id=None, supplier_id=sup["id"],
+                    product_id=product["id"], qty=qty, unit_price=offer["unit_price"], landed_cost=total,
+                    landed_breakdown=json.dumps(breakdown), match_level="EXACT", status=ste,
+                    approval_required=1 if ste == "pending_approval" else 0,
+                    approved_by="policy: auto-approved" if ste == "approved" else None, created_at=now, eta=eta_iso,
+                    notes=f"Subscription first delivery for {so['code']} — {product['name']}"))
+                next_id = (q1(self.conn, "SELECT COALESCE(MAX(id), 0) AS m FROM subscriptions")["m"]) + 1
+                sub_code = f"SUB-{engines.now_dt().year}-{next_id:04d}"
+                sub_id = insert(self.conn, "subscriptions", dict(
+                    code=sub_code, sales_order_id=so["id"], customer_name=so["customer_name"],
+                    product_id=product["id"], supplier_id=sup["id"], qty=qty,
+                    unit_price=round(float(it["unit_price"]), 2), interval=interval, next_delivery=eta_iso,
+                    status="active" if ste == "approved" else "pending_approval", deliveries=1, created_at=now))
+                if ste == "approved":
+                    ship = self._create_sales_shipment(so, product, opt, "Van", sup["city"],
+                                                       f"{str(sup['name']).split()[0]} Fleet", int(breakdown["eta_days"]), qty=qty)
+                    ref = f"{sub_code} · {po} · {ship['tracking_no']}"
+                    status = "scheduled"
+                else:
+                    self._approval_row(order_id, "; ".join(pol["reasons"]), "Subscription agent")
+                    ref = f"{sub_code} · {po}"
+                    status = "awaiting_approval"
+                eta_date = eta_iso
+                self._event("SubscriptionCreated", "subscription", sub_id,
+                            f"{sub_code} {'active' if ste == 'approved' else 'pending approval'} — {product['name']} for {so['customer_name']}, {interval}, next delivery {eta_iso}.",
+                            "info" if ste == "approved" else "warning")
+            cost = total
         elif source in ("supplier", "dropship"):
             sup = q1(self.conn, "SELECT * FROM suppliers WHERE id=?", (detail.get("supplier_id"),))
             offer = q1(self.conn, "SELECT * FROM offers WHERE id=?", (detail.get("offer_id"),))

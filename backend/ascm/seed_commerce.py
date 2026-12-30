@@ -53,6 +53,13 @@ CONNECTOR_SUPPLIERS = [
               ["Marketplace"], 0.48, 0, "2005"),
 ]
 
+RETAIL_SUPPLIERS += [
+    _supplier(16, "PlantHire Direct", "Plant & tool hire", "Manchester", 53.4950, -2.2100,
+              4.5, 0.92, 0.90, 0.12, 1, 1, ["CPA", "ISO 9001"], 0.50, 200, "2011"),
+    _supplier(17, "RoastWorks Coffee Co", "Coffee & pantry subscription", "Manchester", 53.4700, -2.2500,
+              4.7, 0.96, 0.94, 0.08, 1, 2, ["Fairtrade", "BRCGS"], 0.80, 500, "2018"),
+]
+
 COMMERCE_SUPPLIERS = RETAIL_SUPPLIERS + CONNECTOR_SUPPLIERS
 
 
@@ -135,6 +142,36 @@ COMMERCE_PRODUCTS = [
     _product(2020, "TRN-COLD-CHAIN", "Cold-Chain Delivery (per job)", "Transport & delivery", "job", "SwiftCourier",
              {"delivery_type": "cold_chain"}, ["BRCGS"], "Temperature-controlled same-day delivery.",
              commerce_type="transport", sale_price=55.00),
+    # ---------------- rental / hire (deposit + return date + late fee) ----------------
+    _product(2022, "HIR-EXC-15", "Mini Excavator 1.5t — day hire", "Plant hire", "day", "PlantHire",
+             {"hire_unit": "day", "deposit": 300, "late_fee_per_day": 60}, ["CPA", "CE"],
+             "1.5 t mini excavator with operator handover — hire per day, delivered and collected.",
+             commerce_type="rental", sale_price=185.00),
+    _product(2023, "HIR-SCAF-6", "Scaffold Tower 6m — week hire", "Plant hire", "week", "PlantHire",
+             {"hire_unit": "week", "deposit": 200, "late_fee_per_day": 40}, ["PASMA", "ISO 9001"],
+             "6 m alloy scaffold tower — hire per week, delivery and collection included.",
+             commerce_type="rental", sale_price=240.00),
+    _product(2024, "HIR-LIFT-8", "Electric Scissor Lift 8m — week hire", "Plant hire", "week", "PlantHire",
+             {"hire_unit": "week", "deposit": 400, "late_fee_per_day": 75}, ["CE", "IPAF"],
+             "8 m electric scissor lift — indoor use, hire per week.",
+             commerce_type="rental", sale_price=310.00),
+    _product(2025, "HIR-MIX-130", "Concrete Mixer 130L — day hire", "Tool hire", "day", "PlantHire",
+             {"hire_unit": "day", "deposit": 80, "late_fee_per_day": 12}, ["CE"],
+             "130 litre electric concrete mixer — hire per day.",
+             commerce_type="rental", sale_price=38.00),
+    # ---------------- subscriptions (recurring deliveries) ----------------
+    _product(2026, "SUB-MILK-12", "Daily Milk Round — 12×1L", "Subscription", "delivery", "FreshFarm",
+             {"interval": "weekly", "min_term_weeks": 4}, ["BRCGS"],
+             "Weekly chilled milk delivery for site canteens and offices.",
+             commerce_type="subscription", shelf_life_days=5, cold_chain=1, sale_price=13.50),
+    _product(2027, "SUB-COFFEE-1KG", "Coffee Subscription — 1kg RoastWorks", "Subscription", "delivery", "RoastWorks",
+             {"interval": "monthly", "min_term_months": 3}, ["Fairtrade"],
+             "Freshly roasted 1 kg bean subscription delivered monthly.",
+             commerce_type="subscription", shelf_life_days=90, sale_price=22.00),
+    _product(2028, "SUB-PPE-BOX", "PPE Box Subscription — monthly", "Subscription", "delivery", "ToolMart",
+             {"interval": "monthly"}, ["EN 388", "EN ISO 20471"],
+             "Monthly replenishment box of gloves, hi-vis and safety glasses.",
+             commerce_type="subscription", sale_price=34.00),
 ]
 
 
@@ -163,6 +200,16 @@ COMMERCE_OFFERS = [
     _offer(13, 2009, 185.00, 9999, 0, 0.0, 0, 0.95),
     _offer(13, 2010, 12.00, 9999, 0, 0.0, 0, 0.94),
     _offer(13, 2011, 49.00, 9999, 0, 0.0, 0, 0.93),
+    # PlantHire Direct (rental fleet — stock_qty is machine count, not hire periods)
+    _offer(16, 2022, 150.00, 3, 1, 45.0, 0, 0.90),
+    _offer(16, 2023, 190.00, 6, 1, 35.0, 0, 0.90),
+    _offer(16, 2024, 260.00, 2, 2, 55.0, 0, 0.92),
+    _offer(16, 2025, 28.00, 8, 1, 20.0, 0, 0.88),
+    _offer(11, 2025, 32.00, 4, 1, 15.0, 0, 0.86),
+    # Subscriptions (per delivery)
+    _offer(12, 2026, 9.50, 9999, 2, 0.0, 0, 0.93, cold_chain=1),
+    _offer(17, 2027, 15.50, 9999, 3, 0.0, 0, 0.94),
+    _offer(11, 2028, 24.00, 9999, 2, 0.0, 0, 0.90),
 ]
 
 _COMMERCE_WAREHOUSE = {"warehouse": "Shop Stockroom — Central Yard", "lat": 53.4808, "lon": -2.2426}
@@ -196,6 +243,10 @@ CHANNELS = [
          description="Telephone and account-managed orders.", enabled=1),
     dict(id=10, code="food_app", name="Food delivery app", kind="marketplace", fee_pct=0.25,
          description="Food delivery marketplace — 25% commission, same-day cold chain.", enabled=1),
+    dict(id=11, code="hire_desk", name="Hire desk", kind="trade_counter", fee_pct=0.0,
+         description="Plant and tool hire counter — deposits, return dates and late fees tracked.", enabled=1),
+    dict(id=12, code="subscription_store", name="Subscription store", kind="online", fee_pct=0.029,
+         description="Recurring deliveries — milk round, coffee and PPE boxes.", enabled=1),
 ]
 
 
@@ -310,6 +361,15 @@ MARKET_SIGNALS = [
     (2018, 2.0, 4.4, 1.4, 0.07, 0.70, "medium", "Fuel costs lifting courier rates."),
     (2019, 1.5, 3.6, 1.0, 0.06, 0.70, "medium", "Pallet capacity tightening."),
     (2020, 3.6, 7.8, 2.4, 0.08, 0.72, "medium", "Fuel and refrigeration costs climbing."),
+    # rental / hire rates
+    (2022, 4.4, 9.2, 2.8, 0.07, 0.72, "medium", "Plant hire rates rising on strong site demand."),
+    (2023, 2.0, 4.4, 1.2, 0.05, 0.72, "medium", "Access hire rates firm."),
+    (2024, 3.1, 6.8, 1.9, 0.06, 0.72, "medium", "Powered access rates climbing."),
+    (2025, 1.2, 2.8, 0.7, 0.04, 0.74, "high", "Small tool hire rates steady."),
+    # subscriptions
+    (2026, 2.4, 5.0, 1.5, 0.05, 0.72, "high", "Dairy subscription prices rising seasonally."),
+    (2027, 5.8, 12.0, 3.9, 0.16, 0.78, "medium", "Coffee futures lifting subscription prices."),
+    (2028, -1.0, -1.8, -0.5, 0.04, 0.76, "high", "PPE box pricing slightly softer."),
 ]
 
 
@@ -381,6 +441,18 @@ def seed_commerce(conn):
         worker_id=6, sales_order_id=None, task="Site clean — Riverside Block A", booking_date=_day(1), days=2,
         day_rate=125, total=250, status="confirmed", created_at=_stamp(5)))
 
+    # ---- seeded rental agreement + subscription --------------------------------
+    ra_code = f"RA-{year}-0001"
+    ra_id = insert(conn, "rental_agreements", dict(
+        code=ra_code, sales_order_id=None, product_id=2022, supplier_id=16, customer_name="Riverside Contracting Ltd",
+        qty=3, rate_unit="day", rate=185.00, deposit=300.0, start_date=_day(0), return_date=_day(2),
+        status="active", late_fee=0.0, created_at=_stamp(6), returned_at=None))
+    sub_code = f"SUB-{year}-0001"
+    sub_id = insert(conn, "subscriptions", dict(
+        code=sub_code, sales_order_id=None, customer_name="H. Bennett", product_id=2027, supplier_id=17,
+        qty=1, unit_price=22.00, interval="monthly", next_delivery=_day(12), status="active",
+        deliveries=2, created_at=_stamp(24 * 20)))
+
     # ---- events for the new flows ---------------------------------------------
     for etype, agg, agg_id, sev, msg, hours in [
         ("SalesOrderCreated", "sales_order", so1, "info",
@@ -388,6 +460,10 @@ def seed_commerce(conn):
         ("SalesOrderFulfilled", "sales_order", so2, "success",
          f"SO-{year}-0002 fulfilled — cost £{total_cost2:,.2f}, margin £{round(sub2 - fee2 - total_cost2, 2):,.2f}.", 20),
         ("WorkerBooked", "worker", 6, "info", "Danny Lowe booked for 2 day(s) — Site clean, Riverside Block A.", 5),
+        ("RentalBooked", "rental", ra_id, "info",
+         f"{ra_code} active — Mini Excavator 1.5t on hire at £185.00/day, due back {_day(2)} (refundable deposit £300).", 6),
+        ("SubscriptionCreated", "subscription", sub_id, "info",
+         f"{sub_code} active — Coffee Subscription for H. Bennett, monthly, next delivery {_day(12)}.", 24 * 20),
     ]:
         insert(conn, "events", dict(type=etype, aggregate_type=agg, aggregate_id=agg_id, severity=sev,
                                     message=msg, payload="{}", created_at=_stamp(hours)))

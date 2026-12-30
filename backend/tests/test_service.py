@@ -17,8 +17,8 @@ class ServiceTestBase(unittest.TestCase):
 
 class SeedAndQueryTests(ServiceTestBase):
     def test_seed_counts(self):
-        self.assertEqual(len(self.s.list_suppliers()), 19)
-        self.assertEqual(len(self.s.list_products()), 36)
+        self.assertEqual(len(self.s.list_suppliers()), 21)
+        self.assertEqual(len(self.s.list_products()), 43)
         self.assertEqual(len(self.s.list_projects()), 4)
         self.assertEqual(len(self.s.list_requirements()), 8)
         self.assertEqual(len(self.s.list_robots()), 6)
@@ -48,7 +48,7 @@ class SeedAndQueryTests(ServiceTestBase):
         self.assertEqual(k["low_stock"], 7)
         self.assertEqual(k["fleet_total"], 6)
         self.assertEqual(k["fleet_ready"], 5)
-        self.assertEqual(k["suppliers"], 19)
+        self.assertEqual(k["suppliers"], 21)
         self.assertGreater(k["inventory_value"], 0)
         self.assertGreater(k["savings_identified"], 0)
         self.assertEqual(len(o["pipeline"]), 5)
@@ -58,7 +58,7 @@ class SeedAndQueryTests(ServiceTestBase):
     def test_report_meta(self):
         meta = self.s.report_meta()
         self.assertEqual(meta["system"], "AI Supply Chain Management System")
-        self.assertEqual(meta["stats"]["suppliers"], 19)
+        self.assertEqual(meta["stats"]["suppliers"], 21)
         self.assertGreaterEqual(meta["stats"]["protocols"], 15)
         self.assertTrue(meta["endpoints"])
 

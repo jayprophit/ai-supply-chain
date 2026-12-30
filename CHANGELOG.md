@@ -2,6 +2,31 @@
 
 All notable changes to **AI Supply Chain** (the AI Supply Chain Management System).
 
+## [1.3.0] — 2026-12-30 · Rental & subscription commerce
+
+### Added
+- **Rental / hire commerce** (`commerce_type: rental`): 4 hire lines (mini excavator per day, scaffold tower per week,
+  electric scissor lift per week, concrete mixer per day) from PlantHire Direct and ToolMart's hire counter.
+  - Hire options carry a refundable deposit, per-day late fee, computed start/return dates and hire-delivery shipment.
+  - `rental_agreements` table (30 tables total), `GET /api/rental-agreements`, `POST /api/rental-agreements/{id}/return`
+    (late-fee and optional damage-fee calculation, deposit refund), events `RentalBooked` / `RentalReturned`.
+  - Rental fulfilment ignores fleet count as hire periods (3 machines can be hired for 5 days).
+- **Subscription commerce** (`commerce_type: subscription`): Daily Milk Round (weekly, cold chain), RoastWorks Coffee
+  Subscription (monthly), PPE Box Subscription (monthly).
+  - `subscriptions` table with interval, next-delivery date, delivery counter, pause/resume/cancel;
+    `GET /api/subscriptions`, `POST /api/subscriptions/{id}/status`, `POST /api/subscriptions/{id}/deliver`
+    (raises the next purchase order + shipment, advances the schedule, respects policy approvals).
+  - Events `SubscriptionCreated` / `SubscriptionDelivered` / `Paused` / `Resumed` / `Cancelled`.
+- Two new channels: **Hire desk** and **Subscription store** (12 channels).
+- Market signals for all 7 new products (43 signals).
+- Commerce workspace gains **Rental agreements** and **Subscriptions** sections with Mark returned,
+  Deliver next, Pause / Resume / Cancel actions; new sales-order lines support rental and subscription products.
+- Sequential order codes now derive from the current year (`RA-YYYY-000N`, `SUB-YYYY-000N`).
+- Tests: `backend/tests/test_rental_subscription.py` (18 new tests — 152 total) and 10 new in-app JS checks (88 total).
+
+### Changed
+- Version 1.3.0 across backend, report, docs and landing; counts updated (30 tables, 59 endpoints).
+
 ## [1.2.0] — 2026-12-30 · Market intelligence release
 
 ### Added

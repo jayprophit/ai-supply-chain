@@ -67,7 +67,7 @@ class PriceIntelligenceServiceTests(unittest.TestCase):
 
     def test_signals_seeded_for_every_product(self):
         sig = self.s.list_market_signals()
-        self.assertEqual(len(sig), 36)
+        self.assertEqual(len(sig), 43)
         self.assertTrue(all(x["product_name"] for x in sig))
 
     def test_steel_rising_market_locks_price(self):
@@ -144,7 +144,7 @@ class MarketApiTests(unittest.TestCase):
     def test_market_endpoints(self):
         status, payload = self.api.handle("GET", "/api/market/signals")
         self.assertEqual(status, 200)
-        self.assertEqual(len(payload["data"]), 36)
+        self.assertEqual(len(payload["data"]), 43)
         status, payload = self.api.handle("GET", "/api/market/advice", {"product_id": "1001", "qty": "24"})
         self.assertEqual(status, 200)
         self.assertEqual(payload["data"]["advice"], "LOCK_PRICE")

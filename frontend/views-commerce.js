@@ -9,10 +9,10 @@
   const Views = (window.Views = window.Views || {});
   const mem = ASCM.mem, state = ASCM.state;
 
-  const CT_LABEL = { materials: "Materials", retail: "Retail", food: "Food", digital: "Digital", labour: "Labour", transport: "Transport" };
-  const CT_CLASS = { materials: "cyan", retail: "violet", food: "ok", digital: "cyan", labour: "violet", transport: "info" };
-  const SRC_LABEL = { stock: "Stock", supplier: "Supplier", dropship: "Dropship", marketplace: "Marketplace", digital: "Digital", labour: "Labour", transport: "Transport" };
-  const SRC_CLASS = { stock: "ok", supplier: "cyan", dropship: "violet", marketplace: "warn", digital: "ok", labour: "violet", transport: "info" };
+  const CT_LABEL = { materials: "Materials", retail: "Retail", food: "Food", digital: "Digital", labour: "Labour", transport: "Transport", rental: "Rental", subscription: "Subscription" };
+  const CT_CLASS = { materials: "cyan", retail: "violet", food: "ok", digital: "cyan", labour: "violet", transport: "info", rental: "violet", subscription: "cyan" };
+  const SRC_LABEL = { stock: "Stock", supplier: "Supplier", dropship: "Dropship", marketplace: "Marketplace", digital: "Digital", labour: "Labour", transport: "Transport", rental: "Rental", subscription: "Subscription" };
+  const SRC_CLASS = { stock: "ok", supplier: "cyan", dropship: "violet", marketplace: "warn", digital: "ok", labour: "violet", transport: "info", rental: "violet", subscription: "cyan" };
   const SO_STATUS = { sourcing: ["Sourcing", "info"], in_progress: ["In progress", "warn"], fulfilled: ["Fulfilled", "ok"], cancelled: ["Cancelled", "bad"] };
   function soPill(status) { const m = SO_STATUS[status] || [titleCase(status), ""]; return pill(m[0], m[1]); }
   function srcPill(source) { return pill(SRC_LABEL[source] || titleCase(source), SRC_CLASS[source] || "", false); }
@@ -34,8 +34,8 @@
   Views.commerce = {
     title: "Commerce",
     async load() {
-      const [summary, channels, products, orders] = await Promise.all([apiGet("/commerce/summary"), apiGet("/channels"), apiGet("/products"), apiGet("/sales-orders")]);
-      mem.commerce = { summary, channels, products, orders };
+      const [summary, channels, products, orders, rentals, subs] = await Promise.all([apiGet("/commerce/summary"), apiGet("/channels"), apiGet("/products"), apiGet("/sales-orders"), apiGet("/rental-agreements"), apiGet("/subscriptions")]);
+      mem.commerce = { summary, channels, products, orders, rentals, subs };
       if (!state.sub.quoteProduct) state.sub.quoteProduct = 2001;
       if (!state.sub.quoteQty) state.sub.quoteQty = 1;
       if (!state.sub.quoteChannel) state.sub.quoteChannel = 3;
@@ -43,7 +43,7 @@
       if (!state.sub.quote) {
         try { state.sub.quote = await apiGet("/fulfilment/options", { product_id: state.sub.quoteProduct, qty: state.sub.quoteQty, channel_id: state.sub.quoteChannel, required_by: state.sub.quoteReqBy || undefined }); } catch (e) { state.sub.quote = null; }
       }
-      return { summary, channels, products, orders, quote: state.sub.quote };
+      return { summary, channels, products, orders, rentals, subs, quote: state.sub.quote };
     },
     render(d) {
       const summary = d.summary || {}, channels = d.channels || [], products = d.products || [], orders = d.orders || [], side = d.quote;
@@ -107,7 +107,23 @@
       // sales orders --------------------------------------------------------
       html += '<div class="section-title"><span>Sales orders · ' + orders.length + "</span></div>";
       html += orders.length ? orders.map((o) => '<div class="card tight mb-8 click" data-action="so-sheet" data-id="' + o.id + '" style="cursor:pointer"><div class="row top" style="justify-content:space-between;gap:8px"><div class="grow" style="min-width:0"><div class="row wrap gap-4"><b style="font-size:13.5px">' + esc(o.code) + "</b>" + soPill(o.status) + pill(o.channel_name || "—", "outline", false) + '</div><div class="xs muted mt-4">' + esc(o.customer_name) + " · " + o.item_count + " item(s) · " + timeAgo(o.created_at) + '</div></div><div class="right"><b class="tnum">' + gbp2(o.subtotal) + '</b><div class="xs muted">margin ' + gbp2(o.margin) + "</div></div></div></div>").join("") : '<div class="card">' + empty("No sales orders yet — create one from any channel.", "cart") + "</div>";
-      html += '<p class="faint xs center mt-12">A sales order can mix physical goods, food, digital licences, labour and delivery services. Fulfilment picks the best source per line and raises purchase orders, shipments and bookings automatically.</p></div>';
+      // rentals & subscriptions ------------------------------------------------
+      const rentals = d.rentals || [], subs = d.subs || [];
+      const rPill = (r) => r.status === "active" ? pill("Active", "ok") : r.status === "pending_approval" ? pill("Pending approval", "warn") : pill("Returned", "info");
+      const subPill = (s) => s.status === "active" ? pill("Active", "ok") : s.status === "paused" ? pill("Paused", "warn") : pill("Cancelled", "bad");
+      html += '<div class="section-title"><span>Rentals &amp; subscriptions</span><span class="faint" style="text-transform:none;letter-spacing:0;font-weight:600">deposits, return dates and recurring deliveries</span></div>';
+      html += '<div class="card tight mb-8"><div class="card-head"><h2>' + icon("tool") + "Rental agreements · " + rentals.length + "</h2></div>" +
+        (rentals.length ? '<div class="list">' + rentals.map((r) => '<div class="list-item" style="align-items:flex-start"><div class="avatar ' + (r.status === "active" ? "emerald" : r.status === "pending_approval" ? "amber" : "") + '" style="width:32px;height:32px">' + icon("tool") + '</div><div class="li-main"><div class="row wrap gap-4"><span class="li-title" style="font-size:12.5px">' + esc(r.product_name) + "</span>" + rPill(r) + '</div><div class="li-sub">' + esc(r.code) + " · " + esc(r.customer_name) + " · " + num(r.qty) + " " + esc(r.rate_unit) + "(s) @ " + gbp2(r.rate) + " · back " + esc(fmtDate(r.return_date)) + " (" + dueIn(r.return_date) + ")</div>" +
+        '<div class="xs muted mt-4">Deposit ' + gbp0(r.deposit) + " refundable" + (Number(r.late_fee) > 0 ? " · late fee " + gbp2(r.late_fee) : "") + " · " + esc(r.supplier_name || "") + "</div></div>" +
+        (r.status === "active" ? '<button class="btn sm ghost" data-action="return-rental" data-id="' + r.id + '">' + icon("check") + "Mark returned</button>" : "") + "</div>").join("") + "</div>" : empty("No rental agreements", "tool")) + "</div>";
+      html += '<div class="card tight mb-8"><div class="card-head"><h2>' + icon("refresh") + "Subscriptions · " + subs.length + "</h2></div>" +
+        (subs.length ? '<div class="list">' + subs.map((s) => '<div class="list-item" style="align-items:flex-start"><div class="avatar ' + (s.status === "active" ? "emerald" : s.status === "paused" ? "amber" : "") + '" style="width:32px;height:32px">' + icon("refresh") + '</div><div class="li-main"><div class="row wrap gap-4"><span class="li-title" style="font-size:12.5px">' + esc(s.product_name) + "</span>" + subPill(s) + pill(titleCase(s.interval || "monthly"), "outline", false) + '</div><div class="li-sub">' + esc(s.code) + " · " + esc(s.customer_name) + " · " + num(s.qty) + " × " + esc(s.unit) + " per delivery · next " + esc(fmtDate(s.next_delivery)) + " (" + dueIn(s.next_delivery) + ") · " + num(s.deliveries) + " delivered</div></div>" +
+        '<div class="row gap-4" style="flex:none;flex-wrap:wrap;justify-content:flex-end">' +
+        (s.status === "active" ? '<button class="btn xs soft" data-action="sub-deliver" data-id="' + s.id + '">Deliver next</button><button class="btn xs ghost" data-action="sub-action" data-op="pause" data-id="' + s.id + '">Pause</button>' : "") +
+        (s.status === "paused" ? '<button class="btn xs soft" data-action="sub-action" data-op="resume" data-id="' + s.id + '">Resume</button>' : "") +
+        (s.status !== "cancelled" ? '<button class="btn xs ghost" data-action="sub-action" data-op="cancel" data-id="' + s.id + '">Cancel</button>' : "") +
+        "</div></div>").join("") + "</div>" : empty("No subscriptions", "refresh")) + "</div>";
+      html += '<p class="faint xs center mt-12">A sales order can mix physical goods, food, digital licences, labour, delivery, rental and subscription lines. Fulfilment picks the best source per line and raises purchase orders, shipments and bookings automatically.</p></div>';
       return html;
     }
   };

@@ -7,7 +7,7 @@ A full-stack, dependency-free supply-chain system for **all commerce types** —
 - **Public report:** [`docs/PUBLIC_REPORT.md`](docs/PUBLIC_REPORT.md) · standalone HTML in `dist/ascm-public-report.html`.
 - **Offline interactive panel:** `dist/ascm-panel.html` (single file, no server needed).
 
-**Version 1.2.0** · 134 Python tests + 78 in-app JS checks · zero dependencies
+**Version 1.3.0** · 152 Python tests + 88 in-app JS checks · zero dependencies
 
 ## Quick start
 
@@ -23,10 +23,10 @@ Open `frontend/index.html` directly (or `dist/ascm-panel.html`) to use the offli
 
 ```bash
 cd backend
-python3 -m unittest discover -s tests -v      # 134 tests
+python3 -m unittest discover -s tests -v      # 152 tests
 ```
 
-Coverage: spec matching, landed cost, scoring, policy decisions, inventory economics, routing, protocol selection, service workflows (analysis, RFQ, auction, award, approvals, receipts, replenishment, twin, robotics), all-commerce fulfilment (channels, marketplaces, cold chain, digital, labour, transport, sales orders), and the live HTTP server. Plus 78 in-app JS checks in the ASCM app self-test.
+Coverage: spec matching, landed cost, scoring, policy decisions, inventory economics, routing, protocol selection, service workflows (analysis, RFQ, auction, award, approvals, receipts, replenishment, twin, robotics), all-commerce fulfilment (channels, marketplaces, cold chain, digital, labour, transport, sales orders), and the live HTTP server. Plus 88 in-app JS checks in the ASCM app self-test.
 
 ## Project layout
 
@@ -34,12 +34,12 @@ Coverage: spec matching, landed cost, scoring, policy decisions, inventory econo
 backend/
   run.py                    entry point (python3 backend/run.py --port 8787 --reset)
   ascm/
-    db.py                   schema (28 tables) + connection helpers
+    db.py                   schema (30 tables) + connection helpers
     seed.py                 realistic UK construction dataset
     geo.py                  haversine distance
     engines.py              pure decision engines (no I/O)
     service.py              orchestration, workflows, events, audit, digital twin
-    api.py                  stdlib HTTP API (54 endpoints) + static file server
+    api.py                  stdlib HTTP API (59 endpoints) + static file server
     commerce.py             all-commerce mixin: channels, marketplaces, fulfilment, sales orders, workers
     errors.py               shared ServiceError
     seed_commerce.py        commerce seed: channels, marketplace offers, workers, delivery services, sales orders
@@ -77,9 +77,10 @@ dist/                       generated single-file panel + standalone report
 | **Robotics & IoT** | Fleet with battery/health, capability-gated task assignment (maintenance & low-battery guards), sensors, 19 protocols, adaptive link selection |
 | **Digital twin** | Supplier failure, route disruption, demand spike, price shock; metrics, timeline, mitigation playbook, resilience score |
 | **Governance** | Editable policies, approvals queue, domain events, audit log, technology/IP maturity register |
-| **All-commerce** | 10 sales channels (local shop/POS, online store, Amazon FBA/seller-fulfilled, eBay, Etsy, wholesale, trade counter, phone, food app), 13 marketplace listings, stock vs supplier vs dropship vs marketplace vs digital vs labour vs transport fulfilment options, CPU-scored and compared with channel fees and true margin |
+| **All-commerce** | 12 sales channels (local shop/POS, online store, Amazon FBA/seller-fulfilled, eBay, Etsy, wholesale, trade counter, phone, food app), 13 marketplace listings, stock vs supplier vs dropship vs marketplace vs digital vs labour vs transport fulfilment options, CPU-scored and compared with channel fees and true margin |
 | **Labour & services** | Vetted worker pool (skills, CSCS/JIB/Driving/Food Hygiene cards, day rates, ratings); book/release; skill + certification matching; booked workers excluded from quotes |
 | **Market intelligence** | 30/90-day price movement, forecast, volatility and liquidity per product, turned into one of six buying recommendations — Buy now, Wait, Lock price, Buy bulk, Use alternative, Source locally — with reasons and a 30-day index chart, embedded in every fulfilment quote |
+| **Rental & subscriptions** | Plant/tool hire with refundable deposits, computed return dates, late fees and damage handling; recurring deliveries (weekly/fortnightly/monthly) with deliver-next, pause, resume and cancel |
 | **Sales orders** | Mixed-item orders across physical, food, digital, labour and delivery; AI plan per line; one-tap fulfilment that deducts stock, raises purchase orders, books marketplace purchases, delivers digital instantly, books workers and schedules transport |
 
 ## API cheat-sheet
@@ -104,6 +105,9 @@ GET  /api/channels                      GET  /api/marketplace-offers    GET  /ap
 GET  /api/labour-bookings               GET  /api/delivery-services     GET  /api/commerce/summary
 GET  /api/fulfilment/options            GET  /api/sales-orders          GET  /api/sales-orders/{id}
 GET  /api/market/signals                GET  /api/market/advice
+GET  /api/rental-agreements             POST /api/rental-agreements/{id}/return
+GET  /api/subscriptions                 POST /api/subscriptions/{id}/status
+POST /api/subscriptions/{id}/deliver
 POST /api/sales-orders                  POST /api/sales-orders/{id}/fulfil
 POST /api/workers/{id}/book             POST /api/workers/{id}/release
 POST /api/demo/reset
@@ -126,7 +130,7 @@ make docker        # build the container image
 docker run -p 8787:8787 jayprophit/ai-supply-chain   # live API + app on :8787
 ```
 
-GitHub Actions (`.github/workflows/ci.yml`) runs the 134-test suite on every push and pull request.
+GitHub Actions (`.github/workflows/ci.yml`) runs the 152-test suite on every push and pull request.
 
 ## Notes
 
