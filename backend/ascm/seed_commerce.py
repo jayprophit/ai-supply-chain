@@ -485,7 +485,9 @@ def seed_commerce(conn):
         factor = 1.0 + (((int(o["product_id"]) * 37 + int(o["supplier_id"]) * 11) % 13) - 6) / 100.0
         insert(conn, "price_history", dict(product_id=o["product_id"], supplier_id=o["supplier_id"], source="offer",
                                            unit_price=round(float(o["unit_price"]) / factor, 2), currency="GBP",
-                                           note="Historic offer snapshot (seeded)", recorded_at=_stamp(24 * 30)))
+                                           data_class="synthetic_seed",
+                                           note="SYNTHETIC seeded snapshot — NOT observed market data; for demo of price alerts only.",
+                                           recorded_at=_stamp(24 * 30)))
     insert(conn, "price_alerts", dict(product_id=1001, kind="price_rise", severity="warning",
                                       title="Market trend: Structural Steel I-Beam 203×133×25 +6.5% (30d)",
                                       message="Steel I-beam market index moved +6.5% over 30 days (forecast +4.2%). Source: market_signals (modelled).",

@@ -239,6 +239,8 @@ class Api:
                 return 200, svc.approve_return(self._int(seg[1]), body.get("actor") or "J. Powell")
             if len(seg) == 3 and seg[0] == "returns" and seg[2] == "reject":
                 return 200, svc.reject_return(self._int(seg[1]), body.get("actor") or "J. Powell", body.get("reason") or "Rejected")
+            if len(seg) == 3 and seg[0] == "recommerce" and seg[2] == "reconcile":
+                return 200, svc.reconcile_listing(self._int(seg[1]), body)
             if len(seg) == 3 and seg[0] == "quarantine" and seg[2] == "resolve":
                 return 200, svc.resolve_quarantine(self._int(seg[1]), body)
             if seg == ["suppliers", "onboard"]:

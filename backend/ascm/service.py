@@ -1285,6 +1285,9 @@ class SupplyChainService(CommerceMixin):
                 raise ServiceError("Value must be numeric", 422)
             if number < 0:
                 raise ServiceError("Value cannot be negative", 422)
+            floor = engines.STATUTORY_REFUND_FLOORS.get(key)
+            if floor is not None and number < floor:
+                raise ServiceError(f"'{key}' is protected by the statutory consumer-rights floor ({floor:.0%}) and cannot be reduced by an ordinary commercial policy", 422)
             val = str(number)
         elif kind.startswith("select:"):
             allowed = kind.split(":", 1)[1].split(",")
@@ -1422,7 +1425,7 @@ class SupplyChainService(CommerceMixin):
             maturity[row["maturity"]] = maturity.get(row["maturity"], 0) + 1
         return {
             "system": "AI Supply Chain Management System",
-            "version": "1.6.0",
+            "version": "1.6.1",
             "generated_at": engines.now_iso(),
             "stats": {
                 "suppliers": q1(self.conn, "SELECT COUNT(*) AS c FROM suppliers")["c"],
@@ -1470,7 +1473,7 @@ class SupplyChainService(CommerceMixin):
                 "GET /api/supplier-applications", "POST /api/supplier-applications/{id}/decide",
                 "GET /api/price-alerts", "POST /api/price-alerts/scan", "POST /api/price-alerts/{id}/ack", "GET /api/price-history",
                 "GET /api/integration/systems", "GET /api/integration/contracts", "POST /api/integration/systems/{code}/ping",
-                "POST /api/integration/invoke", "GET /api/integration/outbox",
+                "POST /api/integration/invoke", "GET /api/integration/outbox", "POST /api/recommerce/{id}/reconcile",
             ],
             "maturity_labels": {
                 "production": "Production ready", "beta": "Beta", "experimental": "Experimental",

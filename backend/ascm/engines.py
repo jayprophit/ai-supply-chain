@@ -704,9 +704,9 @@ def return_assessment(condition: str = "new", ground: str = "change_of_mind", po
         pct = _pnum(policies, f"return_refund_{gr}", 1.0 if statutory else 0.0)
     pct = round(max(0.0, min(1.0, pct)), 4)
 
-    if gr in ("faulty", "warranty", "transit_damage", "recall") or gr == "customer_damage":
-        action = "quarantine"
-    elif gr == "wrong_item" or ((gr in ("change_of_mind", "commercial")) and cond == "new"):
+    if gr in ("faulty", "warranty", "transit_damage", "recall", "wrong_item", "customer_damage"):
+        action = "quarantine"   # refund eligibility ≠ safe disposition: identity/condition must be verified
+    elif (gr in ("change_of_mind", "commercial")) and cond == "new":
         action = "restock"
     elif cond == "opened":
         action = "resell"
@@ -784,9 +784,21 @@ def supplier_scorecard(supplier: dict, price_ratio: float = 1.0, offer_count: in
         {"metric": "compliance", "value": comp["compliance"], "source": f"{len(certs)} certification(s) on file — self-declared, not externally audited", "verified": False},
         {"metric": "orders", "value": order_count, "source": "purchase orders fulfilled on platform", "verified": True},
     ]
+    verified_share = round(sum(1 for e in evidence if e.get("verified")) / len(evidence), 3)
+    confidence = "low" if verified_share < 0.4 else "medium"
     return {"score": score, "grade": grade, "components": {k: round(v, 4) for k, v in comp.items()},
             "weights": SCORECARD_WEIGHTS, "evidence": evidence, "methodology": SCORECARD_METHODOLOGY,
-            "uncertainty": "Supplier-declared quality, delivery, risk and sustainability values are not independently audited; treat as indicative."}
+            "verified_share": verified_share, "confidence": confidence,
+            "uncertainty": "Supplier-declared quality, delivery, risk and sustainability values are not independently audited; treat as indicative. Confidence is reduced when fewer than 40% of evidence items are platform-verified."}
+
+
+STATUTORY_REFUND_FLOORS = {
+    "return_refund_faulty": 1.0,
+    "return_refund_warranty": 1.0,
+    "return_refund_transit_damage": 1.0,
+    "return_refund_recall": 1.0,
+    "return_refund_wrong_item": 1.0,
+}
 
 
 # --------------------------------------------------------------------------- #

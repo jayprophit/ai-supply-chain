@@ -888,8 +888,8 @@
     else pct = pnum("return_refund_" + gr, statutory ? 1 : 0);
     pct = Math.round(Math.max(0, Math.min(1, pct)) * 10000) / 10000;
     let action;
-    if (["faulty", "warranty", "transit_damage", "recall"].includes(gr) || gr === "customer_damage") action = "quarantine";
-    else if (gr === "wrong_item" || ((gr === "change_of_mind" || gr === "commercial") && cond === "new")) action = "restock";
+    if (["faulty", "warranty", "transit_damage", "recall", "wrong_item", "customer_damage"].includes(gr)) action = "quarantine";
+    else if ((gr === "change_of_mind" || gr === "commercial") && cond === "new") action = "restock";
     else if (cond === "opened") action = "resell";
     else action = "quarantine";
     return { condition: cond, ground: gr, ground_label: RETURN_GROUNDS[gr], refund_pct: pct, statutory, action, action_label: CIRC_LABEL[action], requires_inspection: action === "quarantine", policy_driven: true };
@@ -968,9 +968,11 @@
     refund = U.rnd(Math.max(0, refund), 2);
     const limit = U.num(pm.return_approval_limit, 250);
     const requiresApproval = refund > limit;
+    const idem = String(body.idempotency_key || "").trim() || null;
+    if (idem) { const ex = this.t("returns").find((x) => x.idempotency_key === idem); if (ex) { const out = this._returnFull(ex.id); return { ok: true, idempotent_replay: true, return: out, assessment: assess, refund: out.refund_amount, listing: out.listing, quarantine: out.quarantine }; } }
     const code = this._nextDoc("returns", "RET"), now = U.nowISO();
     const rid = this.nextId("returns");
-    this.t("returns").push({ id: rid, code, sales_order_id: soId, sales_order_item_id: itemId, product_id: product.id, customer_name: String(body.customer_name || "Customer").trim() || "Customer", qty, unit_price: U.rnd(unitPrice, 2), condition, ground, reason: String(body.reason || "").trim() || null, action: assess.action, refund_amount: refund, refund_status: requiresApproval ? "pending_approval" : (refund > 0 ? "recorded" : "none"), status: requiresApproval ? "pending_approval" : "processed", approved_by: null, listing_id: null, quarantine_id: null, created_at: now, processed_at: requiresApproval ? null : now });
+    this.t("returns").push({ id: rid, code, idempotency_key: idem, refund_execution: "recorded_not_paid", sales_order_id: soId, sales_order_item_id: itemId, product_id: product.id, customer_name: String(body.customer_name || "Customer").trim() || "Customer", qty, unit_price: U.rnd(unitPrice, 2), condition, ground, reason: String(body.reason || "").trim() || null, action: assess.action, refund_amount: refund, refund_status: requiresApproval ? "pending_approval" : (refund > 0 ? "recorded" : "none"), status: requiresApproval ? "pending_approval" : "processed", approved_by: null, listing_id: null, quarantine_id: null, created_at: now, processed_at: requiresApproval ? null : now });
     if (requiresApproval) this.event("ReturnApprovalRequested", "return", rid, code + " — refund " + U.gbp(refund) + " exceeds approval limit " + U.gbp(limit) + "; disposition and refund held pending human approval.", "warning");
     else this._disposeReturn(rid);
     this.audit("returns", "return.create", "return", rid, code + " " + ground + "/" + condition + " refund " + refund);

@@ -7,7 +7,7 @@ A full-stack, dependency-free supply-chain system for **all commerce types** —
 - **Public report:** [`docs/PUBLIC_REPORT.md`](docs/PUBLIC_REPORT.md) · standalone HTML in `dist/ascm-public-report.html`.
 - **Offline interactive panel:** `dist/ascm-panel.html` (single file, no server needed).
 
-**Version 1.6.0** · 196 Python tests + 112 in-app JS checks · zero dependencies
+**Version 1.6.1** · 206 Python tests + 113 in-app JS checks · zero dependencies
 
 ## Quick start
 
@@ -23,10 +23,10 @@ Open `frontend/index.html` directly (or `dist/ascm-panel.html`) to use the offli
 
 ```bash
 cd backend
-python3 -m unittest discover -s tests -v      # 196 tests
+python3 -m unittest discover -s tests -v      # 206 tests
 ```
 
-Coverage: spec matching, landed cost, scoring, policy decisions, inventory economics, routing, protocol selection, service workflows (analysis, RFQ, auction, award, approvals, receipts, replenishment, twin, robotics), all-commerce fulfilment (channels, marketplaces, cold chain, digital, labour, transport, sales orders), and the live HTTP server. Plus 112 in-app JS checks in the ASCM app self-test.
+Coverage: spec matching, landed cost, scoring, policy decisions, inventory economics, routing, protocol selection, service workflows (analysis, RFQ, auction, award, approvals, receipts, replenishment, twin, robotics), all-commerce fulfilment (channels, marketplaces, cold chain, digital, labour, transport, sales orders), and the live HTTP server. Plus 113 in-app JS checks in the ASCM app self-test.
 
 ## Project layout
 
@@ -39,7 +39,7 @@ backend/
     geo.py                  haversine distance
     engines.py              pure decision engines (no I/O)
     service.py              orchestration, workflows, events, audit, digital twin
-    api.py                  stdlib HTTP API (85 endpoints) + static file server
+    api.py                  stdlib HTTP API (86 endpoints) + static file server
     commerce.py             all-commerce mixin: channels, marketplaces, fulfilment, sales orders, workers
     errors.py               shared ServiceError
     seed_commerce.py        commerce seed: channels, marketplace offers, workers, delivery services, sales orders
@@ -146,7 +146,11 @@ make docker        # build the container image
 docker run -p 8787:8787 jayprophit/ai-supply-chain   # live API + app on :8787
 ```
 
-GitHub Actions (`.github/workflows/ci.yml`) runs the 196-test suite on every push and pull request.
+GitHub Actions (`.github/workflows/ci.yml`) runs the 206-test suite on every push and pull request.
+
+## Owner decisions & licence
+
+See `docs/OWNER_DECISIONS.md` — the repository **has no licence** (owner decision pending). No licence is inferred from sibling AGPL repos.
 
 ## Notes
 

@@ -547,6 +547,14 @@ class CommerceMixin:
 
     def _create_listing(self, source, product, qty, unit_cost, asking_price, channel, action, reference,
                         inventory_id=None, status="listed", published=0, basis=""):
+        if action == "resell" and reference:
+            dup = q1(self.conn, """SELECT * FROM recommerce_listings WHERE product_id=? AND reference=? AND action='resell'
+                                   AND status='listed' ORDER BY id LIMIT 1""", (product["id"], reference))
+            if dup:
+                dup = dict(dup)
+                dup["product_name"] = product["name"]
+                dup["duplicate_prevented"] = True
+                return dup
         code = self._next_doc("recommerce_listings", "RC")
         if action == "resell":
             recovery = round(0.55 * float(asking_price) * float(qty), 2)
@@ -671,18 +679,35 @@ class CommerceMixin:
         refund = max(0.0, refund)
         limit = float(policies.get("return_approval_limit", 250) or 0)
         requires_approval = refund > limit
+        idem = (str(body.get("idempotency_key") or "").strip() or None)
+        if idem:
+            existing = q1(self.conn, "SELECT id FROM returns WHERE idempotency_key=?", (idem,))
+            if existing:
+                out = self._return_full(existing["id"])
+                return {"ok": True, "idempotent_replay": True, "return": out, "assessment": engines.return_assessment(out["condition"], out["ground"], policies, recyclable),
+                        "refund": out["refund_amount"], "listing": out.get("listing"), "quarantine": out.get("quarantine")}
         code = self._next_doc("returns", "RET")
         now = engines.now_iso()
         status = "pending_approval" if requires_approval else "processed"
         refund_status = "pending_approval" if requires_approval else ("recorded" if refund > 0 else "none")
-        rid = insert(self.conn, "returns", dict(
-            code=code, sales_order_id=so_id, sales_order_item_id=item_id, product_id=product["id"],
-            customer_name=(body.get("customer_name") or "Customer").strip() or "Customer",
-            qty=qty, unit_price=round(float(unit_price), 2), condition=condition, ground=ground,
-            reason=(body.get("reason") or "").strip() or None, action=assess["action"],
-            refund_amount=refund, refund_status=refund_status, status=status, approved_by=None,
-            listing_id=None, quarantine_id=None, created_at=now,
-            processed_at=None if requires_approval else now))
+        try:
+            rid = insert(self.conn, "returns", dict(
+                code=code, sales_order_id=so_id, sales_order_item_id=item_id, product_id=product["id"],
+                customer_name=(body.get("customer_name") or "Customer").strip() or "Customer",
+                qty=qty, unit_price=round(float(unit_price), 2), condition=condition, ground=ground,
+                reason=(body.get("reason") or "").strip() or None, action=assess["action"],
+                refund_amount=refund, refund_status=refund_status, status=status, approved_by=None,
+                listing_id=None, quarantine_id=None, idempotency_key=idem,
+                refund_execution="recorded_not_paid", created_at=now,
+                processed_at=None if requires_approval else now))
+        except Exception as exc:
+            if idem:
+                existing = q1(self.conn, "SELECT id FROM returns WHERE idempotency_key=?", (idem,))
+                if existing:
+                    out = self._return_full(existing["id"])
+                    return {"ok": True, "idempotent_replay": True, "return": out, "assessment": assess,
+                            "refund": out["refund_amount"], "listing": out.get("listing"), "quarantine": out.get("quarantine")}
+            raise exc
         if requires_approval:
             self._event("ReturnApprovalRequested", "return", rid,
                         f"{code} — refund £{refund:,.2f} exceeds approval limit £{limit:,.0f}; disposition and refund held pending human approval.",
@@ -691,8 +716,9 @@ class CommerceMixin:
             self._dispose_return(rid)
         self._audit("returns", "return.create", "return", rid, f"{code} {ground}/{condition} refund {refund}")
         out = self._return_full(rid)
-        return {"ok": True, "return": out, "assessment": assess, "refund": refund, "prior_refunds": round(prior, 2),
-                "requires_approval": requires_approval, "listing": out.get("listing"), "quarantine": out.get("quarantine")}
+        return {"ok": True, "request_id": self.random.randint(100000, 999999), "return": out, "assessment": assess,
+                "refund": refund, "prior_refunds": round(prior, 2), "requires_approval": requires_approval,
+                "refund_execution": "recorded_not_paid", "listing": out.get("listing"), "quarantine": out.get("quarantine")}
 
     def approve_return(self, rid, actor="J. Powell"):
         r = q1(self.conn, "SELECT * FROM returns WHERE id=?", (rid,))
@@ -990,6 +1016,7 @@ class CommerceMixin:
     # Price intelligence & alerts (WP-ASCM-003)
     # ------------------------------------------------------------------ #
     def list_price_history(self, product_id=None, limit=100):
+        # data_class distinguishes synthetic seeded snapshots from future observed market feeds
         if product_id:
             return q(self.conn, "SELECT * FROM price_history WHERE product_id=? ORDER BY recorded_at DESC, id DESC LIMIT ?", (int(product_id), limit))
         return q(self.conn, "SELECT * FROM price_history ORDER BY recorded_at DESC, id DESC LIMIT ?", (limit,))
@@ -1145,13 +1172,34 @@ class CommerceMixin:
                      request=json.dumps(payload), response=json.dumps(result or {}), status=status, created_at=engines.now_iso()))
         self._event("IntegrationInvoked", "integration", oid, f"{ocode} {code} → {status} ({honest})", "info")
         return {"ok": True, "outbox": {"id": oid, "code": ocode, "status": status, "system": cap["system"], "capability": code},
-                "status": status, "result": result, "connected": False, "honest_note": honest, "consequential": cap["consequential"]}
+                "status": status, "result": result, "connected": False, "honest_note": honest, "consequential": cap["consequential"],
+                "inference_source": "deterministic_local_fallback", "external_inference_performed": False,
+                "genesis_reasoning_used": False}
 
     def list_integration_outbox(self, limit=40):
         rows = q(self.conn, "SELECT * FROM integration_outbox ORDER BY id DESC LIMIT ?", (limit,))
         for r in rows:
             r["request"] = engines.jloads(r.get("request"), {}); r["response"] = engines.jloads(r.get("response"), {})
         return rows
+
+    def reconcile_listing(self, listing_id, body):
+        """Record an authorised listing reconciliation (sold / withdrawn / stale) with an external reference."""
+        body = body or {}
+        status = str(body.get("status") or "").lower()
+        if status not in ("sold", "withdrawn", "stale"):
+            raise ServiceError("status must be sold, withdrawn or stale", 422)
+        l = q1(self.conn, "SELECT * FROM recommerce_listings WHERE id=?", (listing_id,))
+        if not l:
+            raise ServiceError("Unknown listing", 404)
+        if l["status"] != "listed":
+            return {"ok": False, "message": f"Listing is already {l['status']}"}
+        if status == "sold" and not body.get("external_ref"):
+            raise ServiceError("external_ref (marketplace sale reference) is required to mark a listing sold", 422)
+        execute(self.conn, "UPDATE recommerce_listings SET status=?, reconciled_at=?, external_ref=? WHERE id=?",
+                (status, engines.now_iso(), (body.get("external_ref") or "").strip() or None, listing_id))
+        self._event("ListingReconciled", "recommerce", listing_id, f"{l['code']} reconciled — {status}" + (f" (external ref {body.get('external_ref')})" if body.get("external_ref") else "") + ".", "success")
+        self._audit("recommerce", "listing.reconcile", "recommerce", listing_id, f"{status}")
+        return {"ok": True, "listing": q1(self.conn, "SELECT * FROM recommerce_listings WHERE id=?", (listing_id,))}
 
     def commerce_summary(self):
         prod_rows = q(self.conn, "SELECT * FROM products")

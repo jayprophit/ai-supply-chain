@@ -2,6 +2,44 @@
 
 All notable changes to **AI Supply Chain** (the AI Supply Chain Management System).
 
+## [1.6.1] — 2026-12-30 · Integrity & safety hardening (ASC-F001–F012 reconciliation)
+
+### Fixed / changed
+- **ASC-F001 (confirmed → fixed):** wrong-item returns no longer auto-restock. Refund entitlement (100% statutory
+  ground) is separated from disposition: faulty/warranty/transit-damage/recall/**wrong-item**/customer-damage all
+  route to **quarantine** (identity, condition, safety and shelf-life verification required before release).
+  Only unopened change-of-mind/commercial returns auto-restock.
+- **ASC-F002 (confirmed → fixed):** statutory refund floors are protected — five `return_refund_*` statutory keys
+  cannot be set below 100% via `POST /api/policies` (422); ordinary change-of-mind/commercial percentages remain
+  configurable (demonstration defaults, jurisdiction note).
+- **ASC-F003 (confirmed → mitigated):** refund cap against the original line value is enforced; returns accept
+  an `idempotency_key` backed by a UNIQUE partial index, so concurrent/duplicate submissions replay the existing
+  return instead of issuing a second refund.
+- **ASC-F004 (not confirmed):** quarantined qty never enters inventory `on_hand`, so it cannot appear in stock
+  options, fulfilment, transfers, donation or recycling without an authorised `quarantine resolve`. Regression
+  test added.
+- **ASC-F005 (confirmed → mitigated):** scorecards now expose `verified_share` and `confidence` (low when fewer
+  than 40% of evidence is platform-verified); self-declared claims flagged.
+- **ASC-F006 (confirmed → labelled):** price history rows carry `data_class=synthetic_seed` with explicit
+  "SYNTHETIC seeded snapshot — NOT observed market data" notes; alerts state the modelled/synthetic source.
+- **ASC-F007 (mitigated):** integration invoke responses now carry `inference_source=deterministic_local_fallback`,
+  `external_inference_performed=false`, `genesis_reasoning_used=false`.
+- **ASC-F011 (confirmed → mitigated):** returns carry `refund_execution=recorded_not_paid`; refunds are records
+  only, never payment execution.
+- **ASC-F012 (confirmed → fixed):** listings gain `reconciled_at` / `external_ref`; duplicate open resell listing
+  for the same reference is prevented; `POST /api/recommerce/{id}/reconcile` records sold (requires external_ref) /
+  withdrawn / stale, and refuses re-reconciling closed listings.
+- **ASC-F008/F009/F010 (confirmed → blockers):** no hosted backend/auth/tenancy; **no repository licence added**
+  (owner decision recorded in `docs/OWNER_DECISIONS.md`; no inference from AGPL siblings).
+- Tests: `backend/tests/test_integrity.py` (10 new — 206 total) and 1 new in-app JS check (113 total).
+- Endpoints 85 → 86 (+ `POST /api/recommerce/{id}/reconcile`); version 1.6.1.
+
+### Honest limitations (unchanged)
+- Faulty/withdrawn statuses are still permissive for sold listings until marketplace APIs exist.
+- No payment provider connected; no external listing publication.
+- No live ecosystem endpoint; federation remains adapter-defined.
+- UI for supplier scorecards/onboarding, price alerts and integration centre remains API-first.
+
 ## [1.6.0] — 2026-12-30 · Hardening, supplier intelligence, price alerts & federation contracts
 
 ### Added / changed (WP-ASCM-001 · 002 · 003 · 007/008 artefacts)

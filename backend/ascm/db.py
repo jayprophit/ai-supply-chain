@@ -478,6 +478,8 @@ CREATE TABLE IF NOT EXISTS returns (
     approved_by TEXT,
     listing_id INTEGER,
     quarantine_id INTEGER,
+    idempotency_key TEXT,
+    refund_execution TEXT DEFAULT 'recorded_not_paid',
     created_at TEXT,
     processed_at TEXT
 );
@@ -498,6 +500,8 @@ CREATE TABLE IF NOT EXISTS recommerce_listings (
     published INTEGER DEFAULT 0,
     basis TEXT,
     reference TEXT,
+    reconciled_at TEXT,
+    external_ref TEXT,
     created_at TEXT
 );
 
@@ -585,6 +589,7 @@ CREATE TABLE IF NOT EXISTS price_history (
     source TEXT DEFAULT 'offer',
     unit_price REAL,
     currency TEXT DEFAULT 'GBP',
+    data_class TEXT DEFAULT 'synthetic_seed',
     note TEXT,
     recorded_at TEXT
 );
@@ -636,6 +641,7 @@ CREATE TABLE IF NOT EXISTS integration_outbox (
 );
 
 CREATE INDEX IF NOT EXISTS idx_offers_product ON offers(product_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_returns_idem ON returns(idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_mp_product ON marketplace_offers(product_id);
 CREATE INDEX IF NOT EXISTS idx_so_items ON sales_order_items(sales_order_id);
 CREATE INDEX IF NOT EXISTS idx_bids_rfq ON bids(rfq_id);
