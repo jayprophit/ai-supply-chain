@@ -185,6 +185,13 @@ class DispatchTests(DispatchBase):
         p1 = self.s.record_receipt(d6["id"], {"received_qty": 3, "restock_inventory_id": c_inv})
         self.assertEqual(p1["restocked_qty"], 0.0)
         self.assertEqual(next(i for i in self.s.list_inventory() if i["id"] == c_inv)["on_hand"], before)
+        other_inv = next(i for i in self.s.list_inventory() if i["id"] != c_inv)["id"]
+        with self.assertRaises(ServiceError) as ctxd:
+            self.s.record_receipt(d6["id"], {"received_qty": 3, "restock_inventory_id": other_inv})
+        self.assertEqual(ctxd.exception.status, 409)
+        with self.assertRaises(ServiceError) as ctxd2:
+            self.s.record_receipt(d6["id"], {"received_qty": 3})
+        self.assertEqual(ctxd2.exception.status, 409)
         p2 = self.s.record_receipt(d6["id"], {"received_qty": 2, "missing_qty": 1, "restock_inventory_id": c_inv})
         self.assertEqual(p2["restocked_qty"], 5.0)
         self.assertEqual(next(i for i in self.s.list_inventory() if i["id"] == c_inv)["on_hand"], before + 5.0)

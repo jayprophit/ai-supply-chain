@@ -1871,6 +1871,12 @@ class CommerceMixin:
             if cum_total > total_disp + 1e-6:
                 raise ServiceError(f"Cumulative receipts {cum_total:g} would exceed dispatched quantity {total_disp:g}", 422)
             outstanding = round(total_disp - cum_total, 4)
+            # destination binding: the restock destination nominated on earlier partial receipts cannot be changed
+            prior_dests = {r[0] for r in self.conn.execute("SELECT DISTINCT restock_inventory_id FROM receipt_proofs WHERE dispatch_id=? AND restock_inventory_id IS NOT NULL", (int(dispatch_id),)).fetchall()}
+            if prior_dests and restock_int is not None and restock_int not in prior_dests:
+                raise ServiceError("Restock destination conflicts with the destination bound by an earlier receipt for this dispatch", 409)
+            if prior_dests and restock_int is None and outstanding <= 1e-6:
+                raise ServiceError("Final settlement must repeat the restock destination bound by earlier receipts", 409)
             if outstanding <= 1e-6:
                 dt_status = "received" if (cum_d + cum_m) <= 1e-6 else "discrepancy"
                 rec_status = dt_status
