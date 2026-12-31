@@ -1135,6 +1135,15 @@
         case u[0] === "inventory" && u[1] === "proposals": r = this.inventoryProposals(); break;
         case u[0] === "inventory": r = this.listInventory(); break;
         case u[0] === "stock-movements": r = this.stockMovements(q.inventory_id ? Number(q.inventory_id) : null, 40); break;
+        case u[0] === "stock-batches": r = (this.seed.stock_batches || []).map(b => {
+          const p = this.product(b.product_id);
+          return Object.assign({}, b, {product_name: p ? p.name : "Unknown product", unit: p ? p.unit : "",
+            eligible_qty: null, blocked_reason: "Seed snapshot only", snapshot: true});
+        }); break;
+        case u[0] === "recalls": r = (this.seed.recalls || []).map(b => {
+          const p = this.product(b.product_id);
+          return Object.assign({}, b, {product_name: p ? p.name : "Unknown product", snapshot: true});
+        }); break;
         case u[0] === "shipments": r = this.listShipments(); break;
         case u[0] === "robots": r = this.listRobots(); break;
         case u[0] === "robot-tasks": r = this.listRobotTasks(); break;

@@ -3,11 +3,11 @@
 A full-stack, dependency-free supply-chain system for **all commerce types** — local shops, online stores, marketplaces (Amazon/eBay/Etsy-style), food, digital, labour & trades, transport/delivery services, construction materials — with procurement, reverse auctions, inventory, logistics, a robotics fleet and a disruption digital twin. Built from the Genesis supply-chain planning thread.
 
 - **Backend:** Python 3 stdlib + SQLite. Pure decision engines, service layer, REST API, static hosting.
-- **Front end:** mobile-first SPA (vanilla JS + CSS design system) that runs against the live API or an identical in-browser demo engine.
+- **Front end:** mobile-first SPA (vanilla JS + CSS design system) that runs against the Python API or an offline JavaScript demo. The demo uses sample records and does not enforce the backend dispatch and returns transactions.
 - **Public report:** [`docs/PUBLIC_REPORT.md`](docs/PUBLIC_REPORT.md) · standalone HTML in `dist/ascm-public-report.html`.
 - **Offline interactive panel:** `dist/ascm-panel.html` (single file, no server needed).
 
-**Version 1.7.0** · 219 Python tests + 113 in-app JS checks · zero dependencies
+**Version 1.7.0** · Python tests and Node lifecycle view checks · zero dependencies
 
 ## Quick start
 
@@ -23,10 +23,10 @@ Open `frontend/index.html` directly (or `dist/ascm-panel.html`) to use the offli
 
 ```bash
 cd backend
-python3 -m unittest discover -s tests -v      # 219 tests
+python3 -m unittest discover -s tests -v
 ```
 
-Coverage: spec matching, landed cost, scoring, policy decisions, inventory economics, routing, protocol selection, service workflows (analysis, RFQ, auction, award, approvals, receipts, replenishment, twin, robotics), all-commerce fulfilment (channels, marketplaces, cold chain, digital, labour, transport, sales orders), and the live HTTP server. Plus 113 in-app JS checks in the ASCM app self-test.
+Coverage: spec matching, landed cost, scoring, policy decisions, inventory economics, routing, protocol selection, service workflows (analysis, RFQ, auction, award, approvals, receipts, replenishment, twin, robotics), all-commerce fulfilment (channels, marketplaces, cold chain, digital, labour, transport, sales orders), and the live HTTP server. Run `node tools/test_lifecycle_view.js` from the repository root for the separate JavaScript lifecycle checks.
 
 ## Project layout
 
@@ -147,7 +147,7 @@ make docker        # build the container image
 docker run -p 8787:8787 jayprophit/ai-supply-chain   # live API + app on :8787
 ```
 
-GitHub Actions (`.github/workflows/ci.yml`) runs the 219-test suite on every push and pull request.
+GitHub Actions (`.github/workflows/ci.yml`) runs backend discovery, builds the panel and checks the JavaScript on pushes to main and pull requests. See the [dispatch and returns notes](docs/DISPATCH_AND_RETURNS.md) for review assumptions.
 
 ## Owner decisions & licence
 

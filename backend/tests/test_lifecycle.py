@@ -89,6 +89,10 @@ class LifecycleBatchTests(Base):
         self.assertEqual(len(self.s.conn.execute("SELECT * FROM reservations WHERE status='reserved'").fetchall()), 0)
 
     def test_reservation_release_restores_capacity(self):
+        # Isolate release of the full 140 units from the separate 20-unit warehouse hold.
+        # test_warehouse_hold_caps_new_reservations exercises the original seeded balance.
+        self.s.conn.execute("UPDATE inventory SET reserved=0 WHERE product_id=1002")
+        self.s.conn.commit()
         a = self.s.allocate_stock({"product_id": 1002, "qty": 140, "strategy": "fefo"})
         self.assertTrue(a["ok"])
         again = self.s.allocate_stock({"product_id": 1002, "qty": 1, "strategy": "fefo"})
@@ -126,7 +130,7 @@ class LifecycleBatchTests(Base):
         self.assertIn("recall", (r["assessment"]["note"] or "").lower())
         closed = self.s.close_recall(rc["recall"]["id"])
         self.assertEqual(closed["recall"]["status"], "closed")
-        self.assertFalse(self.s.issue_recall({"product_id": 1002})["ok"] if False else False)
+        self.assertFalse(self.s.close_recall(rc["recall"]["id"])["ok"])
         with self.assertRaises(ServiceError):
             self.s.issue_recall({"product_id": 1002, "reason": ""})
 
@@ -135,6 +139,106 @@ class LifecycleBatchTests(Base):
         fo = self.s.fulfilment_options(1002, 1, channel_id=2)
         stock = [o for o in fo["options"] if o["source"] == "stock"]
         self.assertTrue(all(not o["eligible"] for o in stock))
+
+
+class LifecycleIntegrityTests(Base):
+    def _batch_a(self):
+        return next(b for b in self.s.list_stock_batches(1002) if b["lot_code"] == "CEM-2601-A")
+
+    def test_recall_releases_reservations_without_phantom_reserved_quantity(self):
+        self.assertTrue(self.s.allocate_stock({"product_id": 1002, "qty": 10, "strategy": "fefo"})["ok"])
+        batch = self._batch_a()
+        self.assertEqual(batch["reserved"], 10)
+        recall = self.s.issue_recall({"product_id": 1002, "lot_code": batch["lot_code"], "reason": "fixture review"})
+        blocked = self._batch_a()
+        self.assertEqual(blocked["status"], "recalled")
+        self.assertEqual(blocked["reserved"], 0)
+        self.assertEqual(blocked["eligible_qty"], 0)
+        reservation = dict(self.s.conn.execute("SELECT * FROM reservations WHERE batch_id=?", (batch["id"],)).fetchone())
+        self.assertEqual(reservation["status"], "released")
+        self.assertFalse(self.s.release_reservation(reservation["id"])["ok"])
+        self.s.close_recall(recall["recall"]["id"])
+        self.assertEqual(self._batch_a()["eligible_qty"], 0)
+
+    def test_new_lot_in_open_recall_is_blocked_on_registration(self):
+        batch = self._batch_a()
+        recall = self.s.issue_recall({"product_id": 1002, "lot_code": batch["lot_code"], "reason": "fixture review"})
+        registered = self.s.add_stock_batch({"inventory_id": batch["inventory_id"], "lot_code": batch["lot_code"], "qty": 2})["batch"]
+        self.assertEqual(registered["status"], "recalled")
+        self.assertEqual(registered["recall_id"], recall["recall"]["id"])
+        other = self.s.add_stock_batch({"inventory_id": batch["inventory_id"], "lot_code": "UNRELATED", "qty": 3})["batch"]
+        self.assertEqual(other["status"], "available")
+        self.s.issue_recall({"product_id": 1002, "reason": "whole product fixture"})
+        later = self.s.add_stock_batch({"inventory_id": batch["inventory_id"], "lot_code": "AFTER-RECALL", "qty": 4})["batch"]
+        self.assertEqual(later["status"], "recalled")
+        self.assertFalse(self.s.allocate_stock({"product_id": 1002, "qty": 1})["ok"])
+
+    def test_invalid_quantities_and_dates_rejected_without_writes(self):
+        api = Api(self.s)
+        before = len(self.s.list_stock_batches())
+        inventory = self._batch_a()["inventory_id"]
+        for fields in ({"qty": "NaN"}, {"qty": "Infinity"}, {"qty": True}, {"expiry_date": "not-a-date"},
+                       {"mfg_date": "2030-02-30"}, {"mfg_date": "2030-03-01", "expiry_date": "2030-02-28"}):
+            with self.subTest(fields=fields):
+                status, _ = api.handle("POST", "/api/stock-batches", {}, {"inventory_id": inventory, "qty": 1, **fields})
+                self.assertEqual(status, 422)
+        self.assertEqual(len(self.s.list_stock_batches()), before)
+        for qty in ("NaN", "Infinity", True, -1):
+            status, _ = api.handle("POST", "/api/inventory/allocate", {}, {"product_id": 1002, "qty": qty})
+            self.assertEqual(status, 422)
+        self.assertEqual(sum(b["reserved"] for b in self.s.list_stock_batches(1002)), 0)
+
+    def test_invalid_legacy_expiry_and_open_recall_are_not_sellable(self):
+        batch = self._batch_a()
+        self.s.conn.execute("UPDATE stock_batches SET expiry_date='invalid' WHERE id=?", (batch["id"],))
+        self.s.conn.commit()
+        self.assertEqual(self._batch_a()["blocked_reason"], "invalid expiry date")
+        self.assertFalse(self.s.allocate_stock({"product_id": 1002, "qty": 71})["ok"])
+        self.s.issue_recall({"product_id": 1002, "reason": "legacy fixture"})
+        # Simulate a pre-fix row with inconsistent label; active recall remains authoritative.
+        self.s.conn.execute("UPDATE stock_batches SET status='available', recall_id=NULL, expiry_date='2030-01-01'")
+        self.s.conn.commit()
+        self.assertTrue(all(b["eligible_qty"] == 0 and b["blocked_reason"] == "recalled" for b in self.s.list_stock_batches(1002)))
+        self.assertFalse(self.s.allocate_stock({"product_id": 1002, "qty": 1})["ok"])
+        stock = [o for o in self.s.fulfilment_options(1002, 1, channel_id=2)["options"] if o["source"] == "stock"]
+        self.assertTrue(stock and all(not o["eligible"] for o in stock))
+
+    def test_recall_and_reservation_status_changes_rollback_together(self):
+        import sqlite3
+        self.assertTrue(self.s.allocate_stock({"product_id": 1002, "qty": 10})["ok"])
+        self.s.conn.execute("""CREATE TRIGGER fixture_abort_recall BEFORE UPDATE OF status ON stock_batches
+            WHEN NEW.status='recalled' BEGIN SELECT RAISE(ABORT, 'fixture'); END""")
+        self.s.conn.commit()
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.s.issue_recall({"product_id": 1002, "lot_code": "CEM-2601-A", "reason": "fixture review"})
+        self.assertEqual(self.s.list_recalls(), [])
+        self.assertEqual(self._batch_a()["reserved"], 10)
+        self.assertEqual(self.s.conn.execute("SELECT status FROM reservations").fetchone()[0], "reserved")
+
+    def test_concurrent_matching_lot_registration_and_recall_serialize(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "fixture.db")
+            a, b = SupplyChainService(path, reset=True), SupplyChainService(path)
+            try:
+                inv_id = a.list_stock_batches(1002)[0]["inventory_id"]
+                gate = threading.Barrier(2)
+                problems = []
+                def worker(fn):
+                    try:
+                        gate.wait(timeout=5)
+                        fn()
+                    except Exception as exc:
+                        problems.append(exc)
+                t1 = threading.Thread(target=worker, args=(lambda: a.add_stock_batch({"inventory_id": inv_id, "lot_code": "CEM-2601-A", "qty": 2}),))
+                t2 = threading.Thread(target=worker, args=(lambda: b.issue_recall({"product_id": 1002, "lot_code": "CEM-2601-A", "reason": "fixture review"}),))
+                t1.start(); t2.start(); t1.join(10); t2.join(10)
+                self.assertFalse(t1.is_alive() or t2.is_alive())
+                self.assertEqual(problems, [])
+                lots = [x for x in a.list_stock_batches(1002) if x["lot_code"] == "CEM-2601-A"]
+                self.assertEqual(len(lots), 2)
+                self.assertTrue(all(x["status"] == "recalled" and x["eligible_qty"] == 0 for x in lots))
+            finally:
+                a.close(); b.close()
 
 
 class ConcurrentRefundTests(unittest.TestCase):

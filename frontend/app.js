@@ -56,7 +56,7 @@
           html += '<button class="side-item' + (state.view === n.id ? " active" : "") + '" data-action="nav" data-view="' + n.id + '">' + icon(n.icon) + "<span>" + esc(n.label) + "</span>" + (n.id === "governance" && mem.pendingApprovals ? '<span class="side-badge">' + mem.pendingApprovals + "</span>" : "") + "</button>";
         });
       });
-      html += '<div class="side-foot">AI Supply Chain Management System<br>v1.0 · ' + (ASCM.api.isDemo() ? "offline demo engine" : "live API") + "</div>";
+      html += '<div class="side-foot">AI Supply Chain Management System<br>v' + esc(window.ASCM_REPORT.version) + ' · ' + (ASCM.api.isDemo() ? "offline demo engine" : "live API") + "</div>";
       sb.innerHTML = html;
     }
     const chips = document.getElementById("nav-chips");

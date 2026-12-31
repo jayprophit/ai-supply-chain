@@ -5,6 +5,7 @@ import json
 import mimetypes
 import os
 import re
+from threading import RLock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -17,6 +18,7 @@ class Api:
 
     def __init__(self, service: SupplyChainService):
         self.svc = service
+        self._request_lock = RLock()
 
     # -- helpers ---------------------------------------------------------- #
     @staticmethod
@@ -32,7 +34,8 @@ class Api:
         path = path.rstrip("/") or "/"
         parts = [p for p in path.split("/") if p]
         try:
-            status, payload = self._route(method.upper(), parts, query, body)
+            with self._request_lock:
+                status, payload = self._route(method.upper(), parts, query, body)
         except ServiceError as exc:
             return exc.status, {"ok": False, "error": exc.message}
         except Exception as exc:  # pragma: no cover - defensive
@@ -161,6 +164,12 @@ class Api:
             if seg == ["price-history"]:
                 pid = self._int(query["product_id"], "product_id") if "product_id" in query else None
                 return 200, {"ok": True, "data": svc.list_price_history(pid, limit)}
+            if seg == ["dispatches"]:
+                return 200, {"ok": True, "data": svc.list_dispatches()}
+            if seg == ["commitment-reconciliation"]:
+                return 200, {"ok": True, "data": svc.list_commitment_reconciliation()}
+            if len(seg) == 3 and seg[0] == "inventory" and seg[2] == "commitments":
+                return 200, {"ok": True, "data": svc.inventory_commitments(self._int(seg[1]))}
             if seg == ["jurisdictions"]:
                 return 200, {"ok": True, "data": svc.list_jurisdictions()}
             if len(seg) == 3 and seg[0] == "products" and seg[2] == "lifecycle":
@@ -243,7 +252,8 @@ class Api:
             if len(seg) == 3 and seg[0] == "contracts" and seg[2] == "calloff":
                 return 200, svc.calloff_contract(self._int(seg[1]), body)
             if seg == ["returns"]:
-                return 201, svc.create_return(body)
+                result = svc.create_return(body)
+                return (409 if result.get("code") == "RETURN_QUANTITY_EXCEEDED" else 201), result
             if len(seg) == 3 and seg[0] == "returns" and seg[2] == "approve":
                 return 200, svc.approve_return(self._int(seg[1]), body.get("actor") or "J. Powell")
             if len(seg) == 3 and seg[0] == "returns" and seg[2] == "reject":
@@ -258,6 +268,16 @@ class Api:
                 return 200, svc.close_recall(self._int(seg[1]))
             if seg == ["inventory", "allocate"]:
                 return 200, svc.allocate_stock(body)
+            if len(seg) == 3 and seg[0] == "inventory" and seg[2] == "hold":
+                return 200, svc.set_warehouse_hold(self._int(seg[1]), body)
+            if seg == ["dispatch"]:
+                return 201, svc.dispatch_stock(body)
+            if len(seg) == 3 and seg[0] == "dispatches" and seg[2] == "receipt":
+                return 201, svc.record_receipt(self._int(seg[1]), body)
+            if seg == ["commitment-overlaps"]:
+                return 201, svc.add_commitment_overlap(body)
+            if len(seg) == 3 and seg[0] == "commitment-overlaps" and seg[2] == "release":
+                return 200, svc.release_commitment_overlap(self._int(seg[1]))
             if len(seg) == 3 and seg[0] == "reservations" and seg[2] == "release":
                 return 200, svc.release_reservation(self._int(seg[1]))
             if len(seg) == 3 and seg[0] == "quarantine" and seg[2] == "resolve":

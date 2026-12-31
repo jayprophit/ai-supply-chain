@@ -2,7 +2,7 @@
 
 PY ?= python3
 
-test:            ## Run the backend test suite (114 tests)
+test:            ## Run the backend test suite
 	cd backend && $(PY) -m unittest discover -s tests -v
 
 run:             ## Start the live API + front end on http://127.0.0.1:8787

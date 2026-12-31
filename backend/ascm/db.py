@@ -664,6 +664,25 @@ CREATE TABLE IF NOT EXISTS jurisdictions (
     faulty_refund_days INTEGER DEFAULT 30, statutory_floor REAL DEFAULT 1.0, opened_return_allowed INTEGER DEFAULT 1,
     change_of_mind_statutory INTEGER DEFAULT 0, source TEXT, effective_date TEXT, version TEXT DEFAULT '1.0'
 );
+CREATE TABLE IF NOT EXISTS commitment_overlaps (
+    id INTEGER PRIMARY KEY, code TEXT UNIQUE, inventory_id INTEGER REFERENCES inventory(id), batch_id INTEGER REFERENCES stock_batches(id),
+    qty REAL, note TEXT, status TEXT DEFAULT 'active', idempotency_key TEXT, created_at TEXT, released_at TEXT
+);
+CREATE TABLE IF NOT EXISTS dispatch_proofs (
+    id INTEGER PRIMARY KEY, code TEXT UNIQUE, reference TEXT, dispatched_by TEXT, evidence_ref TEXT,
+    payload_hash TEXT, request_digest TEXT, lines TEXT DEFAULT '[]', total_qty REAL DEFAULT 0, status TEXT DEFAULT 'dispatched',
+    idempotency_key TEXT, created_at TEXT
+);
+CREATE TABLE IF NOT EXISTS receipt_proofs (
+    id INTEGER PRIMARY KEY, code TEXT UNIQUE, dispatch_id INTEGER REFERENCES dispatch_proofs(id),
+    received_qty REAL DEFAULT 0, damaged_qty REAL DEFAULT 0, missing_qty REAL DEFAULT 0, condition TEXT,
+    received_by TEXT, notes TEXT, evidence_ref TEXT, status TEXT DEFAULT 'received', idempotency_key TEXT,
+    request_digest TEXT, restock_inventory_id INTEGER, restocked_qty REAL DEFAULT 0, created_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_receipt_idem ON receipt_proofs(idempotency_key) WHERE idempotency_key IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_batch_serial ON stock_batches(serial_no) WHERE serial_no IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_overlap_idem ON commitment_overlaps(idempotency_key) WHERE idempotency_key IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_dispatch_idem ON dispatch_proofs(idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_offers_product ON offers(product_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_returns_idem ON returns(idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_mp_product ON marketplace_offers(product_id);
@@ -705,9 +724,13 @@ def execute(conn: sqlite3.Connection, sql: str, params=()) -> sqlite3.Cursor:
     return cur
 
 
-def insert(conn: sqlite3.Connection, table: str, row: dict) -> int:
+def insert(conn: sqlite3.Connection, table: str, row: dict, *, commit: bool = True) -> int:
+    """Use commit=False only inside a transaction owned by the caller."""
+    if not commit and not conn.in_transaction:
+        raise RuntimeError("An active transaction is required for deferred insert")
     cols = ", ".join(row.keys())
     marks = ", ".join(["?"] * len(row))
     cur = conn.execute(f"INSERT INTO {table} ({cols}) VALUES ({marks})", list(row.values()))
-    conn.commit()
+    if commit:
+        conn.commit()
     return cur.lastrowid

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import math
-from datetime import timedelta
+from datetime import date, timedelta
 
 from . import engines
 from .db import execute, insert, q, q1
@@ -18,6 +18,10 @@ from .geo import haversine_km
 # Marketplace connector accounts are represented as suppliers so purchase orders
 # can reference them. They have no rows in the `offers` table.
 CONNECTOR_MAP = {"Amazon (FBA)": 21, "Amazon Fresh": 22, "eBay": 23, "Etsy": 24}
+
+BATCH_ROWS = """SELECT sb.*, EXISTS(SELECT 1 FROM recalls r WHERE r.product_id=sb.product_id
+    AND r.status='open' AND (r.lot_code IS NULL OR r.lot_code=sb.lot_code)) AS active_recall
+    FROM stock_batches sb"""
 
 SHIPMENT_MODE_KEYS = ("Van", "Pallet freight", "Artic freight", "Sea freight", "Air freight")
 
@@ -625,6 +629,16 @@ class CommerceMixin:
                        else "INTERNAL listing record only — not published to any external marketplace (policy allow_external_listings=false)."))
             execute(self.conn, "UPDATE returns SET listing_id=? WHERE id=?", (listing["id"], rid))
 
+    def _quantity_rejection(self, rid, replay=False):
+        # Replays must not repeat a disposition or present an approval.
+        return {"ok": False, "code": "RETURN_QUANTITY_EXCEEDED",
+                "error": "Return quantity exceeds the remaining order line quantity",
+                "idempotent_replay": replay, "return": self._return_full(rid),
+                "refund": 0.0, "refund_execution": "recorded_not_paid",
+                "requires_approval": False, "listing": None, "quarantine": None,
+                "assessment": {"action": "rejected", "refund_pct": 0.0,
+                               "note": "No units accepted. Check previously processed or pending returns."}}
+
     def create_return(self, body):
         ground = str(body.get("ground") or "change_of_mind").lower()
         if ground not in engines.RETURN_GROUNDS:
@@ -652,9 +666,9 @@ class CommerceMixin:
             qty = float(body.get("qty") or 0)
         except (TypeError, ValueError):
             raise ServiceError("qty must be numeric", 422)
-        if qty <= 0:
-            raise ServiceError("qty must be greater than zero", 422)
-        if unit_price is None or unit_price <= 0:
+        if isinstance(body.get("qty"), bool) or not math.isfinite(qty) or qty <= 0:
+            raise ServiceError("qty must be finite and greater than zero", 422)
+        if unit_price is None or not math.isfinite(unit_price) or unit_price <= 0:
             raise ServiceError("Original transaction price is required for a refund — inventory cost is not used", 422)
         unit_price = float(unit_price)
         today_d = engines.today_date()
@@ -686,22 +700,42 @@ class CommerceMixin:
                 if ex:
                     self.conn.commit()
                     out = self._return_full(ex["id"])
+                    if out["status"] == "rejected" and out["action"] == "rejected":
+                        return self._quantity_rejection(ex["id"], replay=True)
                     return {"ok": True, "idempotent_replay": True, "return": out, "assessment": assess,
                             "refund": out["refund_amount"], "listing": out.get("listing"), "quarantine": out.get("quarantine")}
             prior = 0.0
             remaining_refundable = None
+            excess_units = False
             if item_id:
-                prior = float(self.conn.execute("SELECT COALESCE(SUM(refund_amount),0) FROM returns WHERE sales_order_item_id=? AND status IN ('processed','pending_approval')", (item_id,)).fetchone()[0] or 0)
-                remaining_refundable = max(0.0, unit_price * float(so_item["qty"] or 0) - prior)
+                # Both money and physical units are bounded by this line. Pending
+                # approvals hold their units. Rejected requests do not consume any.
+                current = q1(self.conn, "SELECT * FROM sales_order_items WHERE id=?", (item_id,))
+                if not current or any(current[k] != so_item[k] for k in
+                                      ("qty", "unit_price", "product_id", "sales_order_id")):
+                    raise ServiceError("Original order line changed during assessment", 409)
+                totals = q1(self.conn, """SELECT COALESCE(SUM(refund_amount),0) AS amount,
+                    COALESCE(SUM(qty),0) AS units FROM returns WHERE sales_order_item_id=?
+                    AND status IN ('processed','pending_approval')""", (item_id,))
+                prior = float(totals["amount"])
+                ordered = float(current["qty"] or 0)
+                remaining = max(0.0, ordered - float(totals["units"]))
+                excess_units = remaining <= 0 or (qty > remaining and not math.isclose(
+                    qty, remaining, rel_tol=1e-12, abs_tol=0.0))
+                remaining_refundable = max(0.0, unit_price * ordered - prior)
             gross = unit_price * qty * assess["refund_pct"]
             refund = min(gross, remaining_refundable) if remaining_refundable is not None else gross
-            refund = round(max(0.0, refund), 2)
+            refund = 0.0 if excess_units else round(max(0.0, refund), 2)
             limit = float(policies.get("return_approval_limit", 250) or 0)
             requires_approval = refund > limit
             code = self._next_doc("returns", "RET")
             now = engines.now_iso()
             status = "pending_approval" if requires_approval else "processed"
             refund_status = "pending_approval" if requires_approval else ("recorded" if refund > 0 else "none")
+            if excess_units:
+                status = refund_status = "rejected"
+                requires_approval = False
+                assess["action"] = "rejected"
             cur = self.conn.execute(
                 "INSERT INTO returns (code, sales_order_id, sales_order_item_id, product_id, customer_name, qty, unit_price, condition, ground, reason, action, refund_amount, refund_status, status, approved_by, listing_id, quarantine_id, idempotency_key, refund_execution, created_at, processed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (code, so_id, item_id, product["id"], (body.get("customer_name") or "Customer").strip() or "Customer",
@@ -709,6 +743,10 @@ class CommerceMixin:
                  assess["action"], refund, refund_status, status, None, None, None, idem, "recorded_not_paid", now,
                  None if requires_approval else now))
             rid = cur.lastrowid
+            if excess_units:
+                insert(self.conn, "audit_log", dict(actor="returns", action="return.quantity_rejected",
+                    entity_type="return", entity_id=rid, detail=f"{code} line={item_id} requested={qty:g} remaining={remaining:g}",
+                    created_at=now), commit=False)
             self.conn.commit()
         except Exception:
             try:
@@ -716,6 +754,8 @@ class CommerceMixin:
             except Exception:
                 pass
             raise
+        if excess_units:
+            return self._quantity_rejection(rid)
         if requires_approval:
             self._event("ReturnApprovalRequested", "return", rid,
                         f"{code} — refund £{refund:,.2f} exceeds approval limit £{limit:,.0f}; disposition and refund held pending human approval.",
@@ -1220,7 +1260,7 @@ class CommerceMixin:
         if not product:
             raise ServiceError("Unknown product", 404)
         profile = q1(self.conn, "SELECT * FROM product_lifecycle WHERE product_id=?", (product["id"],)) or {}
-        batches = q(self.conn, "SELECT * FROM stock_batches WHERE product_id=? ORDER BY expiry_date, id", (product["id"],))
+        batches = q(self.conn, BATCH_ROWS + " WHERE sb.product_id=? ORDER BY sb.expiry_date, sb.id", (product["id"],))
         recalls = q(self.conn, "SELECT * FROM recalls WHERE product_id=? ORDER BY id DESC", (product["id"],))
         today = engines.today_date()
         today_s = today.isoformat()
@@ -1231,6 +1271,7 @@ class CommerceMixin:
             row["remaining_days"] = (exp - today).days if exp else None
             row["expired"] = bool(exp and exp < today)
             row["remaining_qty"] = round(max(0.0, float(b["qty"] or 0) - float(b["reserved"] or 0)), 2)
+            row["eligible_qty"], row["blocked_reason"] = engines.batch_availability(b, today)
             out_batches.append(row)
         return {
             "product": {"id": product["id"], "sku": product["sku"], "name": product["name"], "unit": product["unit"],
@@ -1244,29 +1285,64 @@ class CommerceMixin:
         }
 
     def list_stock_batches(self, product_id=None):
-        sql = """SELECT sb.*, p.name AS product_name, p.unit FROM stock_batches sb JOIN products p ON p.id=sb.product_id"""
-        if product_id:
-            return q(self.conn, sql + " WHERE sb.product_id=? ORDER BY sb.expiry_date, sb.id", (int(product_id),))
-        return q(self.conn, sql + " ORDER BY sb.product_id, sb.expiry_date, sb.id")
+        sql = BATCH_ROWS.replace("SELECT sb.*,", "SELECT sb.*, p.name AS product_name, p.unit,") + " JOIN products p ON p.id=sb.product_id"
+        rows = (q(self.conn, sql + " WHERE sb.product_id=? ORDER BY sb.expiry_date, sb.id", (int(product_id),))
+                if product_id else q(self.conn, sql + " ORDER BY sb.product_id, sb.expiry_date, sb.id"))
+        for row in rows:
+            row["eligible_qty"], row["blocked_reason"] = engines.batch_availability(row)
+        return rows
+
+    @staticmethod
+    def _batch_date(value, field):
+        if value is None or value == "":
+            return None
+        try:
+            if not isinstance(value, str) or date.fromisoformat(value).isoformat() != value:
+                raise ValueError(field)
+        except ValueError:
+            raise ServiceError(f"{field} must be an ISO date (YYYY-MM-DD)", 422)
+        return value
 
     def add_stock_batch(self, body):
         try:
-            inv = q1(self.conn, "SELECT * FROM inventory WHERE id=?", (int(body.get("inventory_id")),))
-            qty = float(body.get("qty") or 0)
-        except (TypeError, ValueError):
+            raw_id, raw_qty = body.get("inventory_id"), body.get("qty")
+            if isinstance(raw_id, bool) or isinstance(raw_qty, bool) or not (type(raw_id) is int or isinstance(raw_id, str)):
+                raise ValueError("invalid inventory_id or qty")
+            inv_id, qty = int(raw_id), float(raw_qty)
+        except (TypeError, ValueError, OverflowError):
             raise ServiceError("inventory_id and qty are required", 422)
-        if not inv:
-            raise ServiceError("Unknown inventory item", 404)
-        if qty <= 0:
-            raise ServiceError("qty must be greater than zero", 422)
-        product = self._product(inv["product_id"])
-        lot = str(body.get("lot_code") or f"LOT-{engines.now_dt().strftime('%y%m%d')}-{self.random.randint(100, 999)}")
-        row = dict(inventory_id=inv["id"], product_id=product["id"], lot_code=lot, serial_no=body.get("serial_no") or None,
-                   qty=qty, reserved=0, mfg_date=body.get("mfg_date"), expiry_date=body.get("expiry_date"),
-                   best_before=body.get("best_before"), received_at=engines.now_iso(), condition=body.get("condition") or "new",
-                   status=body.get("status") or "available", recall_id=None)
-        bid = insert(self.conn, "stock_batches", row)
-        self._event("StockBatchAdded", "inventory", inv["id"], f"Batch {lot} — {qty:g} × {product['name']} added" + (f" (expires {row['expiry_date']})" if row["expiry_date"] else "") + ".", "info")
+        if inv_id <= 0 or not math.isfinite(qty) or qty <= 0:
+            raise ServiceError("inventory_id and finite qty must be greater than zero", 422)
+        mfg, expiry, best = (self._batch_date(body.get(f), f) for f in ("mfg_date", "expiry_date", "best_before"))
+        if (mfg and expiry and mfg > expiry) or (mfg and best and mfg > best) or (best and expiry and best > expiry):
+            raise ServiceError("batch dates must be ordered manufacture, best-before, expiry", 422)
+        lot = str(body.get("lot_code") or f"LOT-{engines.now_dt().strftime('%y%m%d')}-{self.random.randint(100, 999)}").strip()
+        if not lot:
+            raise ServiceError("lot_code must not be empty", 422)
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            inv = q1(self.conn, "SELECT * FROM inventory WHERE id=?", (inv_id,))
+            if not inv:
+                raise ServiceError("Unknown inventory item", 404)
+            product = self._product(inv["product_id"])
+            recall = q1(self.conn, """SELECT id FROM recalls WHERE product_id=? AND status='open'
+                         AND (lot_code IS NULL OR lot_code=?) ORDER BY id DESC LIMIT 1""", (product["id"], lot))
+            serial_no = (str(body.get("serial_no")).strip() or None) if body.get("serial_no") not in (None, "") else None
+            if serial_no and q1(self.conn, "SELECT id FROM stock_batches WHERE serial_no=?", (serial_no,)):
+                raise ServiceError(f"Serial number {serial_no} already exists — serials must be unique", 409)
+            row = dict(inventory_id=inv["id"], product_id=product["id"], lot_code=lot, serial_no=serial_no,
+                       qty=qty, reserved=0, mfg_date=mfg, expiry_date=expiry, best_before=best,
+                       received_at=engines.now_iso(), condition=body.get("condition") or "new",
+                       status="recalled" if recall else (body.get("status") or "available"),
+                       recall_id=recall["id"] if recall else None)
+            cols = ", ".join(row)
+            placeholders = ", ".join("?" for _ in row)
+            bid = self.conn.execute(f"INSERT INTO stock_batches ({cols}) VALUES ({placeholders})", tuple(row.values())).lastrowid
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        self._event("StockBatchAdded", "inventory", inv["id"], f"Batch {lot} — {qty:g} × {product['name']} added" + (f" (expires {expiry})" if expiry else "") + ("; blocked by open recall" if recall else "") + ".", "info")
         self._audit("warehouse", "batch.add", "stock_batch", bid, lot)
         return {"ok": True, "batch": q1(self.conn, "SELECT * FROM stock_batches WHERE id=?", (bid,)), "batch_id": bid}
 
@@ -1283,17 +1359,23 @@ class CommerceMixin:
         if not reason:
             raise ServiceError("reason is required for a recall", 422)
         lot_code = (str(body.get("lot_code") or "").strip() or None)
-        code = self._next_doc("recalls", "RCL")
-        now = engines.now_iso()
-        rid = insert(self.conn, "recalls", dict(code=code, product_id=product["id"], lot_code=lot_code, reason=reason,
-                                                severity=body.get("severity") or "high", status="open", issued_at=now, closed_at=None))
-        if lot_code:
-            affected = q(self.conn, "SELECT * FROM stock_batches WHERE product_id=? AND lot_code=? AND status='available'", (product["id"], lot_code))
-        else:
-            affected = q(self.conn, "SELECT * FROM stock_batches WHERE product_id=? AND status='available'", (product["id"],))
-        for b in affected:
-            execute(self.conn, "UPDATE stock_batches SET status='recalled', recall_id=? WHERE id=?", (rid, b["id"]))
-            execute(self.conn, "UPDATE reservations SET status='released' WHERE batch_id=? AND status='reserved'", (b["id"],))
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            code = self._next_doc("recalls", "RCL")
+            now = engines.now_iso()
+            rid = self.conn.execute("""INSERT INTO recalls(code,product_id,lot_code,reason,severity,status,issued_at,closed_at)
+                VALUES (?,?,?,?,?,'open',?,NULL)""", (code, product["id"], lot_code, reason, body.get("severity") or "high", now)).lastrowid
+            if lot_code:
+                affected = q(self.conn, "SELECT * FROM stock_batches WHERE product_id=? AND lot_code=? AND status='available'", (product["id"], lot_code))
+            else:
+                affected = q(self.conn, "SELECT * FROM stock_batches WHERE product_id=? AND status='available'", (product["id"],))
+            for batch in affected:
+                self.conn.execute("UPDATE reservations SET status='released' WHERE batch_id=? AND status='reserved'", (batch["id"],))
+                self.conn.execute("UPDATE stock_batches SET status='recalled', recall_id=?, reserved=0 WHERE id=?", (rid, batch["id"]))
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
         self._event("RecallIssued", "recall", rid,
                     f"{code} — {product['name']}{(' lot ' + lot_code) if lot_code else ''}: {len(affected)} batch(es) blocked from allocation/fulfilment. Reason: {reason}", "critical")
         self._audit("quality", "recall.issue", "recall", rid, code)
@@ -1310,6 +1392,45 @@ class CommerceMixin:
         self._event("RecallClosed", "recall", recall_id, f"{r['code']} closed (batches remain blocked until manually dispositioned).", "info")
         return {"ok": True, "recall": q1(self.conn, "SELECT * FROM recalls WHERE id=?", (recall_id,))}
 
+    def _product_recalled(self, product_id):
+        return bool(q1(self.conn, """SELECT 1 FROM recalls WHERE product_id=?
+            AND lot_code IS NULL AND status='open' LIMIT 1""", (product_id,)))
+
+    def _dispatch_capacity(self, inv):
+        """Return free units and their lot records at this specific warehouse.
+
+        The pre-existing inventory holds and the newer per-lot reservations
+        are separate ledgers. Cap lot eligibility by the uncommitted balance.
+        """
+        batches = q(self.conn, BATCH_ROWS + " WHERE sb.inventory_id=? ORDER BY sb.id", (inv["id"],))
+        if self._product_recalled(inv["product_id"]):
+            return 0.0, batches
+        if not batches and q1(self.conn, """SELECT 1 FROM recalls WHERE product_id=?
+                AND status='open' LIMIT 1""", (inv["product_id"],)):
+            # A lot-specific exclusion cannot be checked against untracked stock.
+            return 0.0, batches
+        if any(b["product_id"] != inv["product_id"] for b in batches):
+            return 0.0, batches
+        try:
+            on_hand = float(inv["on_hand"])
+            holds = [float(inv["reserved"])] + [float(b["reserved"]) for b in batches]
+        except (TypeError, ValueError, OverflowError):
+            return 0.0, batches
+        if not all(math.isfinite(n) and n >= 0 for n in [on_hand, *holds]):
+            return 0.0, batches
+        free = max(0.0, on_hand - sum(holds))
+        if batches:
+            free = min(free, sum(engines.batch_availability(b)[0] for b in batches))
+        return free, batches
+
+    @staticmethod
+    def _complete_batch_plan(plan, qty):
+        # The allocator returns four decimal places. Never commit a rounded
+        # shortfall or a zero-quantity reservation.
+        parts = plan["allocations"]
+        return (bool(parts) and not plan["shortfall"] and all(a["qty"] > 0 for a in parts)
+                and math.isclose(math.fsum(a["qty"] for a in parts), qty, rel_tol=0, abs_tol=1e-9))
+
     def allocate_stock(self, body):
         """Atomic, strategy-driven batch allocation/reservation (FEFO default). All-or-nothing under BEGIN IMMEDIATE."""
         body = body or {}
@@ -1317,27 +1438,35 @@ class CommerceMixin:
         if not product:
             raise ServiceError("Unknown product", 404)
         try:
+            if isinstance(body.get("qty"), bool):
+                raise ValueError("invalid quantity")
             qty = float(body.get("qty") or 0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise ServiceError("qty must be numeric", 422)
-        if qty <= 0:
-            raise ServiceError("qty must be greater than zero", 422)
+        if not math.isfinite(qty) or qty <= 0:
+            raise ServiceError("qty must be finite and greater than zero", 422)
         strategy = str(body.get("strategy") or "fefo").lower()
         if strategy not in engines.ALLOCATION_STRATEGIES:
             raise ServiceError("strategy must be fefo, fifo or lifo", 422)
         reference = body.get("reference") or "ALLOC"
-        self.conn.commit()
         self.conn.execute("BEGIN IMMEDIATE")
         try:
-            batches = [dict(r) for r in self.conn.execute("SELECT * FROM stock_batches WHERE product_id=? ORDER BY id", (product["id"],)).fetchall()]
-            plan = engines.allocate_batches(batches, qty, strategy)
-            if plan["shortfall"] > 1e-6:
+            batches, limits = [], {}
+            for inv in q(self.conn, "SELECT * FROM inventory WHERE product_id=? ORDER BY id", (product["id"],)):
+                limits[inv["id"]], rows = self._dispatch_capacity(inv)
+                batches.extend(rows)
+            plan = engines.allocate_batches(batches, qty, strategy, warehouse_limits=limits)
+            if not self._complete_batch_plan(plan, qty):
                 self.conn.rollback()
                 return {"ok": False, "message": f"Insufficient eligible stock — allocated {plan['allocated']:g}, shortfall {plan['shortfall']:g}",
                         "plan": plan}
             codes = []
             for a in plan["allocations"]:
-                self.conn.execute("UPDATE stock_batches SET reserved = COALESCE(reserved,0) + ? WHERE id=?", (a["qty"], a["batch_id"]))
+                changed = self.conn.execute("""UPDATE stock_batches SET reserved = MIN(qty, reserved + ?)
+                    WHERE id=? AND product_id=? AND qty - reserved >= ? - 1e-9""",
+                    (a["qty"], a["batch_id"], product["id"], a["qty"]))
+                if changed.rowcount != 1:
+                    raise ServiceError("Insufficient lot balance for reservation", 409)
                 rcode = self._next_doc("reservations", "RES")
                 self.conn.execute("INSERT INTO reservations (code, batch_id, product_id, qty, reference, status, created_at) VALUES (?,?,?,?,?,?,?)",
                                   (rcode, a["batch_id"], product["id"], a["qty"], reference, "reserved", engines.now_iso()))
@@ -1356,23 +1485,451 @@ class CommerceMixin:
                 "excluded": plan["excluded"], "requested": qty, "allocated": plan["allocated"]}
 
     def release_reservation(self, res_id):
-        r = q1(self.conn, "SELECT * FROM reservations WHERE id=?", (res_id,))
-        if not r:
-            raise ServiceError("Unknown reservation", 404)
-        if r["status"] != "reserved":
-            return {"ok": False, "message": f"Reservation is already {r['status']}"}
-        self.conn.commit()
         self.conn.execute("BEGIN IMMEDIATE")
         try:
-            cur = self.conn.execute("UPDATE reservations SET status='released' WHERE id=? AND status='reserved'", (res_id,))
-            if cur.rowcount:
-                self.conn.execute("UPDATE stock_batches SET reserved = MAX(0, COALESCE(reserved,0) - ?) WHERE id=?", (r["qty"], r["batch_id"]))
+            r = q1(self.conn, "SELECT * FROM reservations WHERE id=?", (res_id,))
+            if not r:
+                raise ServiceError("Unknown reservation", 404)
+            if r["status"] != "reserved":
+                self.conn.rollback()
+                return {"ok": False, "message": f"Reservation is already {r['status']}"}
+            self.conn.execute("UPDATE reservations SET status='released' WHERE id=? AND status='reserved'", (res_id,))
+            self.conn.execute("UPDATE stock_batches SET reserved = MAX(0, COALESCE(reserved,0) - ?) WHERE id=?", (r["qty"], r["batch_id"]))
             self.conn.commit()
         except Exception:
             self.conn.rollback()
             raise
         self._event("ReservationReleased", "inventory", r["product_id"], f"{r['code']} released ({r['qty']:g}).", "info")
-        return {"ok": True, "reservation": q1(self.conn, "SELECT * FROM reservations WHERE id=?", (res_id,))}
+        batch_row = q1(self.conn, "SELECT inventory_id FROM stock_batches WHERE id=?", (r["batch_id"],))
+        adjustments = self._reconcile_overlaps(batch_row["inventory_id"]) if batch_row else []
+        return {"ok": True, "reservation": q1(self.conn, "SELECT * FROM reservations WHERE id=?", (res_id,)), "overlap_adjustments": adjustments}
+
+    # ------------------------------------------------------------------ #
+    # WP004-B: inventory commitment accounting (warehouse holds vs lot reservations)
+    # ------------------------------------------------------------------ #
+    def _commitment_report(self, inv_row):
+        inv_id = inv_row["id"]
+        physical = float(inv_row["on_hand"] or 0)
+        warehouse_hold = float(inv_row["reserved"] or 0)
+        batches = q(self.conn, "SELECT * FROM stock_batches WHERE inventory_id=?", (inv_id,))
+        lot_reserved = round(sum(float(b["reserved"] or 0) for b in batches), 2)
+        overlaps = q(self.conn, "SELECT * FROM commitment_overlaps WHERE inventory_id=? AND status='active' ORDER BY id", (inv_id,))
+        verified_overlap = round(min(sum(float(o["qty"] or 0) for o in overlaps), warehouse_hold, lot_reserved), 2)
+        distinct = round(warehouse_hold + lot_reserved - verified_overlap, 2)
+        oversold = distinct > physical + 1e-9
+        uncommitted = round(max(0.0, physical - distinct), 2)
+        today_s = engines.today_date().isoformat()
+        eligible = [b for b in batches if b["status"] == "available" and not b.get("recall_id")
+                    and (not b.get("expiry_date") or str(b["expiry_date"])[:10] >= today_s)]
+        if batches:
+            eligible_unreserved = round(sum(max(0.0, float(b["qty"] or 0) - float(b["reserved"] or 0)) for b in eligible), 2)
+            saleable = round(min(uncommitted, eligible_unreserved), 2)
+        else:
+            eligible_unreserved = None
+            saleable = uncommitted
+        return {
+            "inventory_id": inv_id, "product_id": inv_row["product_id"], "warehouse": inv_row["warehouse"],
+            "physical": round(physical, 2), "warehouse_hold": round(warehouse_hold, 2), "lot_reserved": lot_reserved,
+            "verified_overlap": verified_overlap, "distinct_committed": distinct, "uncommitted": uncommitted,
+            "oversold": oversold, "oversold_by": round(max(0.0, distinct - physical), 2),
+            "eligible_lot_unreserved": eligible_unreserved, "saleable": saleable,
+            "overlaps": overlaps,
+            "batches": [{"id": b["id"], "lot_code": b["lot_code"], "qty": b["qty"], "reserved": b["reserved"],
+                         "status": b["status"], "expiry_date": b.get("expiry_date")} for b in batches],
+            "model": "distinct_committed = warehouse_hold + lot_reserved - verified_overlap; uncommitted = max(0, physical - distinct_committed); saleable = min(uncommitted, eligible_lot_unreserved)",
+        }
+
+    def inventory_commitments(self, inventory_id):
+        inv = q1(self.conn, """SELECT i.*, p.name AS product_name, p.sku, p.unit FROM inventory i
+                               JOIN products p ON p.id = i.product_id WHERE i.id=?""", (int(inventory_id),))
+        if not inv:
+            raise ServiceError("Unknown inventory item", 404)
+        row = dict(inv)
+        row.pop("product_name", None)
+        rep = self._commitment_report(row)
+        rep["product_name"] = inv["product_name"]
+        return rep
+
+    def list_commitment_reconciliation(self):
+        rows = []
+        for inv in self._inventory_rows():
+            r = self._commitment_report(dict(inv))
+            r["product_name"] = inv["product_name"]
+            r["sku"] = inv["sku"]
+            r["unit"] = inv["unit"]
+            if r["warehouse_hold"] or r["lot_reserved"] or r["overlaps"] or r["oversold"]:
+                rows.append(r)
+        totals = {
+            "physical": round(sum(r["physical"] for r in rows), 2),
+            "warehouse_hold": round(sum(r["warehouse_hold"] for r in rows), 2),
+            "lot_reserved": round(sum(r["lot_reserved"] for r in rows), 2),
+            "verified_overlap": round(sum(r["verified_overlap"] for r in rows), 2),
+            "distinct_committed": round(sum(r["distinct_committed"] for r in rows), 2),
+            "uncommitted": round(sum(r["uncommitted"] for r in rows), 2),
+            "saleable": round(sum(r["saleable"] for r in rows), 2),
+            "oversold_items": sum(1 for r in rows if r["oversold"]),
+        }
+        return {"items": rows, "totals": totals, "generated_at": engines.now_iso(),
+                "model": "warehouse holds and lot reservations are separate commitments; verified_overlap records explicit overlap relationships so the same commitment is never counted twice."}
+
+    def _reconcile_overlaps(self, inventory_id):
+        """Trim/release active overlaps so verified overlap never exceeds current hold or lot reservations."""
+        self.conn.commit()
+        self.conn.execute("BEGIN IMMEDIATE")
+        adjustments = []
+        try:
+            inv_row = self.conn.execute("SELECT * FROM inventory WHERE id=?", (inventory_id,)).fetchone()
+            if not inv_row:
+                self.conn.commit()
+                return []
+            hold = float(inv_row["reserved"] or 0)
+            batch_res = {r["id"]: float(r["reserved"] or 0) for r in self.conn.execute("SELECT id, reserved FROM stock_batches WHERE inventory_id=?", (inventory_id,)).fetchall()}
+            rows = [dict(r) for r in self.conn.execute("SELECT * FROM commitment_overlaps WHERE inventory_id=? AND status='active' ORDER BY id DESC", (inventory_id,)).fetchall()]
+            used = 0.0
+            per_batch = {}
+            for o in rows:  # newest trimmed first
+                b_res = batch_res.get(o["batch_id"], 0.0)
+                b_used = per_batch.get(o["batch_id"], 0.0)
+                allowed = max(0.0, min(o["qty"], hold - used, b_res - b_used))
+                if allowed < o["qty"] - 1e-9:
+                    adjustments.append({"overlap_id": o["id"], "code": o["code"], "from": o["qty"], "to": round(allowed, 4)})
+                    if allowed <= 1e-9:
+                        self.conn.execute("UPDATE commitment_overlaps SET status='released', released_at=? WHERE id=?", (engines.now_iso(), o["id"]))
+                    else:
+                        self.conn.execute("UPDATE commitment_overlaps SET qty=? WHERE id=?", (round(allowed, 4), o["id"]))
+                used += allowed
+                per_batch[o["batch_id"]] = b_used + allowed
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        for a in adjustments:
+            self._event("CommitmentOverlapAdjusted", "inventory", inventory_id,
+                        f"{a['code']} reconciled — verified overlap {a['from']:g} → {a['to']:g} after commitment change.", "warning")
+            self._audit("warehouse", "commitment.overlap.adjust", "inventory", inventory_id, f"{a['code']} {a['from']:g}->{a['to']:g}")
+        return adjustments
+
+    def set_warehouse_hold(self, inventory_id, body):
+        body = body or {}
+        inv = q1(self.conn, "SELECT * FROM inventory WHERE id=?", (int(inventory_id),))
+        if not inv:
+            raise ServiceError("Unknown inventory item", 404)
+        try:
+            qty = float(body.get("qty"))
+        except (TypeError, ValueError):
+            raise ServiceError("qty is required", 422)
+        if qty < 0:
+            raise ServiceError("Hold qty cannot be negative", 422)
+        execute(self.conn, "UPDATE inventory SET reserved=?, updated_at=? WHERE id=?", (round(qty, 4), engines.now_iso(), inventory_id))
+        adjustments = self._reconcile_overlaps(inventory_id)
+        self._event("WarehouseHoldSet", "inventory", inventory_id, f"Warehouse hold set to {qty:g} (was {float(inv['reserved'] or 0):g}).", "info")
+        self._audit("warehouse", "hold.set", "inventory", inventory_id, f"{qty:g}")
+        rep = self.inventory_commitments(inventory_id)
+        rep["overlap_adjustments"] = adjustments
+        return {"ok": True, "report": rep}
+
+    def add_commitment_overlap(self, body):
+        body = body or {}
+        try:
+            inv = q1(self.conn, "SELECT * FROM inventory WHERE id=?", (int(body.get("inventory_id")),))
+            batch = q1(self.conn, "SELECT * FROM stock_batches WHERE id=?", (int(body.get("batch_id")),))
+            qty = float(body.get("qty") or 0)
+        except (TypeError, ValueError):
+            raise ServiceError("inventory_id, batch_id and qty are required", 422)
+        if not inv or not batch:
+            raise ServiceError("Unknown inventory item or batch", 404)
+        if int(batch["inventory_id"]) != int(inv["id"]):
+            raise ServiceError("Batch does not belong to that inventory item", 422)
+        if qty <= 0:
+            raise ServiceError("qty must be greater than zero", 422)
+        idem = (str(body.get("idempotency_key") or "").strip() or None)
+        self.conn.commit()
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            if idem:
+                ex = self.conn.execute("SELECT * FROM commitment_overlaps WHERE idempotency_key=?", (idem,)).fetchone()
+                if ex:
+                    self.conn.commit()
+                    return {"ok": True, "idempotent_replay": True, "overlap": dict(ex), "report": None}
+            inv = dict(self.conn.execute("SELECT * FROM inventory WHERE id=?", (inv["id"],)).fetchone())
+            batch = dict(self.conn.execute("SELECT * FROM stock_batches WHERE id=?", (batch["id"],)).fetchone())
+            hold = float(inv["reserved"] or 0)
+            lot_res = float(batch["reserved"] or 0)
+            eb = float(self.conn.execute("SELECT COALESCE(SUM(qty),0) FROM commitment_overlaps WHERE batch_id=? AND status='active'", (batch["id"],)).fetchone()[0] or 0)
+            ei = float(self.conn.execute("SELECT COALESCE(SUM(qty),0) FROM commitment_overlaps WHERE inventory_id=? AND status='active'", (inv["id"],)).fetchone()[0] or 0)
+            if eb + qty > lot_res + 1e-9:
+                self.conn.rollback()
+                return {"ok": False, "message": f"Verified overlap cannot exceed the batch's lot reservation ({lot_res:g}; already verified {eb:g})"}
+            if ei + qty > hold + 1e-9:
+                self.conn.rollback()
+                return {"ok": False, "message": f"Verified overlap cannot exceed the warehouse hold ({hold:g}; already verified {ei:g})"}
+            code = self._next_doc("commitment_overlaps", "OVL")
+            cur = self.conn.execute("INSERT INTO commitment_overlaps (code, inventory_id, batch_id, qty, note, status, idempotency_key, created_at, released_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                                    (code, inv["id"], batch["id"], round(qty, 4), (body.get("note") or "").strip() or None, "active", idem, engines.now_iso(), None))
+            oid = cur.lastrowid
+            self.conn.commit()
+        except Exception:
+            try:
+                self.conn.rollback()
+            except Exception:
+                pass
+            raise
+        self._event("CommitmentOverlapVerified", "inventory", inv["id"],
+                    f"{code}: {qty:g} units of warehouse hold verified as overlapping lot {batch['lot_code']} reservation — counted once.", "info")
+        self._audit("warehouse", "commitment.overlap", "inventory", inv["id"], f"{code} {qty:g}")
+        return {"ok": True, "overlap": q1(self.conn, "SELECT * FROM commitment_overlaps WHERE id=?", (oid,)),
+                "report": self.inventory_commitments(inv["id"])}
+
+    def release_commitment_overlap(self, oid):
+        o = q1(self.conn, "SELECT * FROM commitment_overlaps WHERE id=?", (oid,))
+        if not o:
+            raise ServiceError("Unknown commitment overlap", 404)
+        if o["status"] != "active":
+            return {"ok": False, "message": f"Overlap is already {o['status']}"}
+        execute(self.conn, "UPDATE commitment_overlaps SET status='released', released_at=? WHERE id=?", (engines.now_iso(), oid))
+        self._event("CommitmentOverlapReleased", "inventory", o["inventory_id"], f"{o['code']} released ({o['qty']:g}) — overlap no longer counted.", "info")
+        return {"ok": True, "overlap": q1(self.conn, "SELECT * FROM commitment_overlaps WHERE id=?", (oid,)),
+                "report": self.inventory_commitments(o["inventory_id"])}
+
+    # ------------------------------------------------------------------ #
+    # WP004-C: atomic multi-line dispatch, proof of dispatch & receipt reconciliation
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _hash_payload(obj):
+        import hashlib
+        return hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+    def _dispatch_plan(self, lines, strategy):
+        """Validate every line and allocate lots. Called INSIDE the write transaction (ASC-DSP-F001)."""
+        errors, plan = [], []
+        for idx, ln in enumerate(lines):
+            try:
+                inv = q1(self.conn, "SELECT * FROM inventory WHERE id=?", (int(ln.get("inventory_id")),))
+                qty = float(ln.get("qty") or 0)
+            except (TypeError, ValueError):
+                errors.append({"line": idx + 1, "error": "inventory_id and qty are required"}); continue
+            if not inv:
+                errors.append({"line": idx + 1, "error": "unknown inventory item"}); continue
+            if ln.get("product_id") not in (None, "") and int(ln["product_id"]) != int(inv["product_id"]):
+                errors.append({"line": idx + 1, "error": "inventory item does not hold that product"}); continue
+            if qty <= 0:
+                errors.append({"line": idx + 1, "error": "qty must be greater than zero"}); continue
+            batches = q(self.conn, "SELECT * FROM stock_batches WHERE inventory_id=?", (inv["id"],))
+            if not batches:
+                free = float(inv["on_hand"] or 0) - float(inv["reserved"] or 0)
+                if qty > free + 1e-9:
+                    errors.append({"line": idx + 1, "error": f"insufficient uncommitted stock: free {free:g}, requested {qty:g}"}); continue
+                plan.append({"line": idx + 1, "inv": dict(inv), "qty": qty,
+                             "allocations": [{"batch_id": None, "lot_code": None, "qty": round(qty, 4), "expiry_date": None}],
+                             "product": self._product(inv["product_id"])})
+                continue
+            alloc = engines.allocate_batches(batches, qty, strategy)
+            if alloc["shortfall"] > 1e-6:
+                errors.append({"line": idx + 1, "error": f"insufficient eligible stock: allocated {alloc['allocated']:g}, shortfall {alloc['shortfall']:g}",
+                               "excluded": alloc["excluded"]}); continue
+            by_id = {b["id"]: b for b in batches}
+            serial_err = None
+            for al in alloc["allocations"]:
+                bb = by_id.get(al["batch_id"])
+                if bb and bb.get("serial_no"):
+                    rem = float(bb["qty"] or 0) - float(bb["reserved"] or 0)
+                    if abs(al["qty"] - rem) > 1e-6:
+                        serial_err = f"serial-tracked batch {bb['serial_no']} must be dispatched in full ({rem:g}), not {al['qty']:g}"
+            if serial_err:
+                errors.append({"line": idx + 1, "error": serial_err}); continue
+            plan.append({"line": idx + 1, "inv": dict(inv), "qty": qty, "allocations": alloc["allocations"],
+                         "product": self._product(inv["product_id"])})
+        return errors, plan
+
+    def dispatch_stock(self, body):
+        body = body or {}
+        lines = body.get("lines") or []
+        if not lines:
+            raise ServiceError("At least one dispatch line is required", 422)
+        dispatched_by = str(body.get("dispatched_by") or "warehouse").strip() or "warehouse"
+        reference = str(body.get("reference") or "").strip() or None
+        evidence_ref = str(body.get("evidence_ref") or "").strip() or None
+        strategy = str(body.get("strategy") or "fefo").lower()
+        if strategy not in engines.ALLOCATION_STRATEGIES:
+            raise ServiceError("strategy must be fefo, fifo or lifo", 422)
+        idem = (str(body.get("idempotency_key") or "").strip() or None)
+        req_sig = sorted([(int(l.get("inventory_id") or 0), round(float(l.get("qty") or 0), 6)) for l in lines if isinstance(l, dict)])
+        request_digest = self._hash_payload({"lines": req_sig, "reference": reference, "dispatched_by": dispatched_by,
+                                             "evidence_ref": evidence_ref, "strategy": strategy})
+        # ASC-DSP-F001: acquire the write transaction BEFORE reading, validating or allocating any stock.
+        self.conn.commit()
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            if idem:
+                ex = self.conn.execute("SELECT * FROM dispatch_proofs WHERE idempotency_key=?", (idem,)).fetchone()
+                if ex:
+                    if (ex["request_digest"] or "") != request_digest:   # ASC-DSP-F002: payload-bound idempotency
+                        self.conn.rollback()
+                        raise ServiceError("Idempotency key conflict: this key was already used with a different dispatch payload", 409)
+                    row = dict(ex); row["lines"] = engines.jloads(ex["lines"], [])
+                    self.conn.commit()
+                    return {"ok": True, "idempotent_replay": True, "dispatch": row}
+            errors, plan = self._dispatch_plan(lines, strategy)
+            if errors:
+                self.conn.rollback()
+                return {"ok": False, "message": "Dispatch rejected as a whole — no stock was consumed", "errors": errors}
+            now = engines.now_iso()
+            dcode = self._next_doc("dispatch_proofs", "DSP")
+            saved_lines = []
+            for p in plan:
+                inv = p["inv"]
+                for a in p["allocations"]:
+                    if a["batch_id"] is None:
+                        continue
+                    # defence in depth: conditional update inside the same transaction
+                    cur = self.conn.execute("UPDATE stock_batches SET qty = MAX(0, qty - ?), status = CASE WHEN serial_no IS NOT NULL AND qty - ? <= 0 THEN 'dispatched' ELSE status END WHERE id=? AND status='available' AND qty >= ?", (a["qty"], a["qty"], a["batch_id"], a["qty"]))
+                    if cur.rowcount != 1:
+                        raise ServiceError(f"Line {p['line']}: batch {a['lot_code']} changed during dispatch — transaction aborted")
+                self.conn.execute("UPDATE inventory SET on_hand = MAX(0, on_hand - ?), updated_at=? WHERE id=?", (p["qty"], now, inv["id"]))
+                self.conn.execute("INSERT INTO stock_movements (inventory_id, type, qty, reference, reason, created_at) VALUES (?,?,?,?,?,?)",
+                                  (inv["id"], "out", p["qty"], dcode, f"Dispatch {reference or dcode} — lots: " + ", ".join(f"{a['lot_code']}×{a['qty']:g}" for a in p["allocations"]), now))
+                saved_lines.append({"line": p["line"], "product_id": inv["product_id"], "product_name": p["product"]["name"],
+                                    "inventory_id": inv["id"], "warehouse": inv["warehouse"], "qty": p["qty"],
+                                    "allocations": [{"batch_id": a["batch_id"], "lot_code": a["lot_code"], "qty": a["qty"], "expiry_date": a["expiry_date"]} for a in p["allocations"]]})
+            total_qty = round(sum(p["qty"] for p in plan), 4)
+            payload_hash = self._hash_payload({"lines": saved_lines, "reference": reference, "dispatched_by": dispatched_by,
+                                               "evidence_ref": evidence_ref, "total_qty": total_qty})
+            cur = self.conn.execute("INSERT INTO dispatch_proofs (code, reference, dispatched_by, evidence_ref, payload_hash, request_digest, lines, total_qty, status, idempotency_key, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                                    (dcode, reference, dispatched_by, evidence_ref, payload_hash, request_digest, json.dumps(saved_lines), total_qty, "dispatched", idem, now))
+            did = cur.lastrowid
+            self.conn.commit()
+        except ServiceError:
+            try:
+                self.conn.rollback()
+            except Exception:
+                pass
+            raise
+        except Exception as exc:
+            try:
+                self.conn.rollback()
+            except Exception:
+                pass
+            if idem:
+                ex = q1(self.conn, "SELECT * FROM dispatch_proofs WHERE idempotency_key=?", (idem,))
+                if ex and (ex["request_digest"] or "") == request_digest:
+                    row = dict(ex); row["lines"] = engines.jloads(ex["lines"], [])
+                    return {"ok": True, "idempotent_replay": True, "dispatch": row}
+            raise exc
+        self._event("DispatchRecorded", "dispatch", did, f"{dcode} dispatched {total_qty:g} unit(s) across {len(saved_lines)} line(s) by {dispatched_by}; proof hash {payload_hash[:12]}…", "success")
+        self._audit(dispatched_by, "dispatch.record", "dispatch", did, f"{dcode} {payload_hash[:12]}")
+        return {"ok": True, "dispatch": {"id": did, "code": dcode, "reference": reference, "dispatched_by": dispatched_by,
+                                         "evidence_ref": evidence_ref, "payload_hash": payload_hash, "request_digest": request_digest,
+                                         "lines": saved_lines, "total_qty": total_qty, "status": "dispatched", "created_at": now}}
+
+    def record_receipt(self, dispatch_id, body):
+        """ASC-DSP-F005/F006: partial/multiple receipts, payload-bound idempotency, atomic destination restocking."""
+        body = body or {}
+        d = q1(self.conn, "SELECT * FROM dispatch_proofs WHERE id=?", (int(dispatch_id),))
+        if not d:
+            raise ServiceError("Unknown dispatch", 404)
+        try:
+            received = float(body.get("received_qty") if body.get("received_qty") not in (None, "") else 0)
+            damaged = float(body.get("damaged_qty") or 0)
+            missing = float(body.get("missing_qty") or 0)
+        except (TypeError, ValueError):
+            raise ServiceError("received_qty, damaged_qty and missing_qty must be numeric", 422)
+        if min(received, damaged, missing) < 0:
+            raise ServiceError("Quantities cannot be negative", 422)
+        if received + damaged + missing <= 0:
+            raise ServiceError("Receipt event must contain a positive quantity", 422)
+        idem = (str(body.get("idempotency_key") or "").strip() or None)
+        restock_inv_id = body.get("restock_inventory_id")
+        try:
+            restock_int = int(restock_inv_id) if restock_inv_id not in (None, "") else None
+        except (TypeError, ValueError):
+            raise ServiceError("restock_inventory_id must be an integer", 422)
+        req_digest = self._hash_payload({"dispatch_id": int(dispatch_id), "received": round(received, 4), "damaged": round(damaged, 4),
+                                         "missing": round(missing, 4), "received_by": str(body.get("received_by") or "customer"),
+                                         "condition": body.get("condition") or "as dispatched",
+                                         "restock_inventory_id": restock_int})
+        if idem:
+            ex = q1(self.conn, "SELECT * FROM receipt_proofs WHERE idempotency_key=?", (idem,))
+            if ex:
+                if (ex.get("request_digest") or "") != req_digest:
+                    raise ServiceError("Receipt idempotency conflict: key already used with a different receipt payload", 409)
+                return {"ok": True, "idempotent_replay": True, "receipt": ex,
+                        "dispatch": q1(self.conn, "SELECT id, code, status FROM dispatch_proofs WHERE id=?", (ex["dispatch_id"],))}
+        if d["status"] in ("received", "discrepancy"):
+            raise ServiceError(f"Dispatch {d['code']} is already closed ({d['status']})", 409)
+        self.conn.commit()
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur_d = self.conn.execute("SELECT * FROM dispatch_proofs WHERE id=?", (int(dispatch_id),)).fetchone()
+            if cur_d["status"] in ("received", "discrepancy"):
+                raise ServiceError(f"Dispatch {cur_d['code']} is already closed ({cur_d['status']})", 409)
+            prior = self.conn.execute("SELECT COALESCE(SUM(received_qty),0), COALESCE(SUM(damaged_qty),0), COALESCE(SUM(missing_qty),0) FROM receipt_proofs WHERE dispatch_id=?", (int(dispatch_id),)).fetchone()
+            cum_r = float(prior[0] or 0) + received
+            cum_d = float(prior[1] or 0) + damaged
+            cum_m = float(prior[2] or 0) + missing
+            total_disp = float(cur_d["total_qty"] or 0)
+            cum_total = round(cum_r + cum_d + cum_m, 4)
+            if cum_total > total_disp + 1e-6:
+                raise ServiceError(f"Cumulative receipts {cum_total:g} would exceed dispatched quantity {total_disp:g}", 422)
+            outstanding = round(total_disp - cum_total, 4)
+            # destination binding: the restock destination nominated on earlier partial receipts cannot be changed
+            prior_dests = {r[0] for r in self.conn.execute("SELECT DISTINCT restock_inventory_id FROM receipt_proofs WHERE dispatch_id=? AND restock_inventory_id IS NOT NULL", (int(dispatch_id),)).fetchall()}
+            if prior_dests and restock_int is not None and restock_int not in prior_dests:
+                raise ServiceError("Restock destination conflicts with the destination bound by an earlier receipt for this dispatch", 409)
+            if prior_dests and restock_int is None and outstanding <= 1e-6:
+                raise ServiceError("Final settlement must repeat the restock destination bound by earlier receipts", 409)
+            if outstanding <= 1e-6:
+                dt_status = "received" if (cum_d + cum_m) <= 1e-6 else "discrepancy"
+                rec_status = dt_status
+            else:
+                dt_status = "partially_received"
+                rec_status = "partially_received"
+            restocked_qty = 0.0
+            if outstanding <= 1e-6 and restock_int is not None and cum_r > 0:
+                # ASC-DSP-F006: restock received (undamaged, non-missing) quantity only, inside the same transaction
+                dest_inv = self.conn.execute("SELECT * FROM inventory WHERE id=?", (restock_int,)).fetchone()
+                if not dest_inv:
+                    raise ServiceError("Unknown restock destination inventory item", 404)
+                restocked_qty = round(cum_r, 4)
+                now_r = engines.now_iso()
+                self.conn.execute("UPDATE inventory SET on_hand = on_hand + ?, updated_at=? WHERE id=?", (restocked_qty, now_r, restock_int))
+                self.conn.execute("INSERT INTO stock_movements (inventory_id, type, qty, reference, reason, created_at) VALUES (?,?,?,?,?,?)",
+                                  (restock_int, "in", restocked_qty, self._next_doc("receipt_proofs", "RCP"), f"Receipt restock for dispatch {cur_d['code']} (received qty only; damaged/missing excluded)", now_r))
+            rcode = self._next_doc("receipt_proofs", "RCP")
+            received_by = str(body.get("received_by") or "customer").strip() or "customer"
+            cur = self.conn.execute("INSERT INTO receipt_proofs (code, dispatch_id, received_qty, damaged_qty, missing_qty, condition, received_by, notes, evidence_ref, status, idempotency_key, request_digest, restock_inventory_id, restocked_qty, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                    (rcode, int(dispatch_id), round(received, 4), round(damaged, 4), round(missing, 4),
+                                     body.get("condition") or "as dispatched", received_by, (body.get("notes") or "").strip() or None,
+                                     body.get("evidence_ref"), rec_status, idem, req_digest, restock_int, restocked_qty, engines.now_iso()))
+            rid = cur.lastrowid
+            self.conn.execute("UPDATE dispatch_proofs SET status=? WHERE id=?", (dt_status, int(dispatch_id)))
+            self.conn.commit()
+        except ServiceError:
+            try:
+                self.conn.rollback()
+            except Exception:
+                pass
+            raise
+        except Exception:
+            try:
+                self.conn.rollback()
+            except Exception:
+                pass
+            raise
+        self._event("ReceiptRecorded", "dispatch", d["id"],
+                    f"{rcode} for {d['code']} — received {received:g}, damaged {damaged:g}, missing {missing:g}; outstanding {outstanding:g} ({dt_status}).",
+                    "success" if dt_status == "received" else "warning")
+        self._audit(received_by, "receipt.record", "dispatch", d["id"], rcode)
+        return {"ok": True, "receipt": q1(self.conn, "SELECT * FROM receipt_proofs WHERE id=?", (rid,)),
+                "dispatch": q1(self.conn, "SELECT id, code, status FROM dispatch_proofs WHERE id=?", (d["id"],)),
+                "restocked_qty": restocked_qty,
+                "cumulative": {"received": round(cum_r, 4), "damaged": round(cum_d, 4), "missing": round(cum_m, 4), "outstanding": outstanding}}
+
+    def list_dispatches(self):
+        rows = q(self.conn, "SELECT * FROM dispatch_proofs ORDER BY id DESC LIMIT 50")
+        for r in rows:
+            r["lines"] = engines.jloads(r.get("lines"), [])
+            r["receipt"] = q1(self.conn, "SELECT * FROM receipt_proofs WHERE dispatch_id=? ORDER BY id DESC LIMIT 1", (r["id"],))
+        return rows
 
     def commerce_summary(self):
         prod_rows = q(self.conn, "SELECT * FROM products")
@@ -1464,14 +2021,7 @@ class CommerceMixin:
         if ct not in ("labour", "transport", "rental", "subscription") and not product.get("instant"):
             pickup = bool(channel and channel.get("kind") in ("pos_local", "trade_counter"))
             for i in q(self.conn, "SELECT * FROM inventory WHERE product_id=?", (product["id"],)):
-                available = float(i["on_hand"]) - float(i["reserved"])
-                batches = q(self.conn, "SELECT * FROM stock_batches WHERE inventory_id=?", (i["id"],))
-                if batches:
-                    _today = engines.today_date().isoformat()
-                    sellable = sum(max(0.0, float(b["qty"] or 0) - float(b["reserved"] or 0)) for b in batches
-                                   if b["status"] == "available" and not b.get("recall_id")
-                                   and (not b.get("expiry_date") or str(b["expiry_date"]) >= _today))
-                    available = min(available, sellable)
+                available, _ = self._dispatch_capacity(i)
                 eligible = available >= qty
                 reason = None if eligible else f"Insufficient stock ({available:g} available)"
                 ds_list = self._delivery_services_for(product, channel, qty) if eligible else []
@@ -1684,6 +2234,10 @@ class CommerceMixin:
                            "service_type": ds.get("service_type")},
             })
 
+        if self._product_recalled(product["id"]):
+            for option in options:
+                option.update(eligible=False, excluded_reason="Open product recall")
+                option["badges"] = ["Recall hold"]
         scored = engines.score_fulfilment_options(options, days_available=days_avail)
         eligible = [o for o in scored if o.get("eligible")]
         recommended = eligible[0] if eligible else None
@@ -1816,7 +2370,7 @@ class CommerceMixin:
 
     # -- fulfilment execution ------------------------------------------------
     def _create_sales_shipment(self, so, product, opt, mode, origin, carrier, eta_days,
-                               digital=False, eta_date_override=None, qty=1.0):
+                               digital=False, eta_date_override=None, qty=1.0, *, commit=True):
         eta = eta_date_override or (engines.now_dt() + timedelta(days=int(eta_days))).date().isoformat()
         distance = 0.0 if digital else 14.0
         weight = 0.0 if digital else max(0.5, round(qty * 3.0, 1))
@@ -1827,8 +2381,76 @@ class CommerceMixin:
             tracking_no=tracking, order_id=None, supplier_id=None, project_id=None, carrier=carrier, mode=mode,
             origin=origin, destination=so["customer_name"], status=status, distance_km=distance,
             weight_kg=weight, cost=round(float(opt.get("delivery_cost") or 0), 2), co2_kg=co2,
-            progress=1.0 if digital else 0.0, eta=eta, delay_reason=None, created_at=engines.now_iso()))
+            progress=1.0 if digital else 0.0, eta=eta, delay_reason=None, created_at=engines.now_iso()), commit=commit)
         return q1(self.conn, "SELECT * FROM shipments WHERE id=?", (sid,))
+
+    def _dispatch_stock_line(self, so, it, product, channel, opt, qty):
+        """Consume eligible stock once, with shipment, trace and line in one write."""
+        inventory_id = (opt.get("detail") or {}).get("inventory_id")
+        if (not math.isfinite(qty) or qty <= 0 or type(inventory_id) is not int
+                or opt.get("id") != f"stock-{inventory_id}" or not opt.get("eligible")):
+            raise ServiceError("Invalid stock selection", 409)
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            now = engines.now_iso()
+            line = q1(self.conn, """SELECT i.qty FROM sales_order_items i
+                JOIN sales_orders o ON o.id=i.sales_order_id
+                WHERE i.id=? AND o.id=? AND i.product_id=? AND i.status='sourcing'
+                AND o.status NOT IN ('cancelled','fulfilled')""", (it["id"], so["id"], product["id"]))
+            inv = q1(self.conn, "SELECT * FROM inventory WHERE id=? AND product_id=?",
+                     (inventory_id, product["id"]))
+            if not line or line["qty"] != qty or not inv:
+                raise ServiceError("Sales line or stock selection has changed", 409)
+            available, batches = self._dispatch_capacity(inv)
+            if available < qty:
+                raise ServiceError("Stock no longer eligible at selected warehouse", 409)
+
+            allocations = []
+            if batches:
+                plan = engines.allocate_batches(batches, qty, "fefo")
+                if not self._complete_batch_plan(plan, qty):
+                    raise ServiceError("Cannot fulfil exact quantity from eligible lots", 409)
+                allocations = plan["allocations"]
+                serials = {b["id"]: b["serial_no"] for b in batches}
+                for part in allocations:
+                    part["serial_no"] = serials[part["batch_id"]]
+                    changed = self.conn.execute("""UPDATE stock_batches SET qty=MAX(reserved, qty-?)
+                        WHERE id=? AND inventory_id=? AND product_id=? AND status='available'
+                        AND qty-reserved >= ? - 1e-9""",
+                        (part["qty"], part["batch_id"], inventory_id, product["id"], part["qty"]))
+                    if changed.rowcount != 1:
+                        raise ServiceError("Insufficient free lot balance", 409)
+            changed = self.conn.execute("""UPDATE inventory SET on_hand=on_hand-?, updated_at=?
+                WHERE id=? AND product_id=? AND on_hand-reserved >= ?""",
+                (qty, now, inventory_id, product["id"], qty))
+            if changed.rowcount != 1:
+                raise ServiceError("Insufficient free inventory", 409)
+            movement = insert(self.conn, "stock_movements", dict(
+                inventory_id=inventory_id, type="out", qty=qty, reference=so["code"],
+                reason=f"Sales order {so['code']} ({channel.get('name', '')})", created_at=now), commit=False)
+            status, ref, eta = "fulfilled", "Collected in store", None
+            if channel.get("kind") not in ("pos_local", "trade_counter"):
+                mode = "Pallet freight" if qty >= 8 else "Van"
+                ship = self._create_sales_shipment(so, product, opt, mode, inv["warehouse"],
+                    f"{str(inv['warehouse']).split('—')[0].strip()} van",
+                    int(opt.get("eta_days") or 0), qty=qty, commit=False)
+                status, ref, eta = "scheduled", ship["tracking_no"], ship["eta"]
+            trace = {"inventory_id": inventory_id, "stock_movement_id": movement,
+                     "warehouse": inv["warehouse"], "lot_allocations": allocations}
+            snap = {k: opt.get(k) for k in ("id", "source", "title", "provider", "subtitle",
+                    "unit_price", "total_cost", "eta_days", "badges", "score", "score_components")}
+            snap["detail"] = {**opt["detail"], **trace}
+            cost = round(float(opt["total_cost"]), 2)
+            line_change = self.conn.execute("""UPDATE sales_order_items SET status=?, option_source='stock',
+                option_title=?, cost=?, option=?, ref=? WHERE id=? AND status='sourcing'""",
+                (status, opt["title"], cost, json.dumps(snap), ref, it["id"]))
+            if line_change.rowcount != 1:
+                raise ServiceError("Sales line already processed", 409)
+            insert(self.conn, "audit_log", dict(actor="sales", action="stock.dispatch",
+                entity_type="sales_order_item", entity_id=it["id"], detail=json.dumps(trace),
+                created_at=now), commit=False)
+        return {"item_id": it["id"], "ok": True, "status": status, "source": "stock",
+                "title": opt["title"], "cost": cost, "ref": ref, "eta": eta, **trace}
 
     def _execute_fulfilment(self, so, it, product, channel, opt, qty=None):
         now = engines.now_iso()
@@ -1841,23 +2463,10 @@ class CommerceMixin:
         ref, status, eta_date = "", "fulfilled", None
         carrier_mode = "Van"
         if source == "stock":
-            inv = q1(self.conn, """SELECT * FROM inventory WHERE product_id=? AND COALESCE(on_hand,0)-COALESCE(reserved,0) >= ?
-                                   ORDER BY CASE WHEN warehouse LIKE 'Central%' THEN 0 ELSE 1 END, id LIMIT 1""", (product["id"], qty))
-            if not inv:
-                return {"item_id": it["id"], "ok": False, "message": "Stock no longer available — re-quote and try again", "cost": 0.0, "status": "sourcing"}
-            execute(self.conn, "UPDATE inventory SET on_hand = on_hand - ?, updated_at=? WHERE id=?", (qty, now, inv["id"]))
-            insert(self.conn, "stock_movements", dict(inventory_id=inv["id"], type="out", qty=qty, reference=so["code"],
-                                                      reason=f"Sales order {so['code']} ({channel.get('name', '')})", created_at=now))
-            pickup = channel.get("kind") in ("pos_local", "trade_counter")
-            if pickup:
-                status, ref = "fulfilled", "Collected in store"
-            else:
-                mode = "Pallet freight" if qty >= 8 else "Van"
-                ship = self._create_sales_shipment(so, product, opt, mode, inv["warehouse"],
-                                                   f"{str(inv['warehouse']).split('—')[0].strip()} van", int(opt.get("eta_days") or 0), qty=qty)
-                status, ref, eta_date = "scheduled", ship["tracking_no"], ship["eta"]
-            cost = round(float(opt.get("total_cost") or 0), 2)
-        elif source == "contract":
+            return self._dispatch_stock_line(so, it, product, channel, opt, qty)
+        if self._product_recalled(product["id"]):
+            raise ServiceError("Open product recall", 409)
+        if source == "contract":
             crow = q1(self.conn, """SELECT c.*, s.name AS supplier_name FROM contracts c
                                     JOIN suppliers s ON s.id = c.supplier_id WHERE c.id=?""", (detail.get("contract_id"),))
             if not crow:
@@ -2114,6 +2723,10 @@ class CommerceMixin:
             want = choices.get(str(it["id"])) or choices.get(it["id"])
             if want:
                 chosen = next((o for o in eligible if o["id"] == want or o["source"] == want), None)
+            if want and not chosen and (want == "stock" or str(want).startswith("stock-")):
+                unresolved += 1
+                results.append({"item_id": it["id"], "ok": False, "message": "Selected stock no longer eligible. Re-quote."})
+                continue
             if not chosen:
                 chosen = fo.get("recommended")
             if not chosen:
@@ -2140,7 +2753,7 @@ class CommerceMixin:
         self._audit("sales", "sales_order.fulfil", "sales_order", order_id, status)
         out = self._sales_order_detail(order_id)
         out["results"] = results
-        out["ok"] = True
+        out["ok"] = not unresolved
         return out
 
     # ------------------------------------------------------------------ #

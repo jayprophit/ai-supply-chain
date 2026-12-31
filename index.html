@@ -46,8 +46,8 @@ h2.sec{font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--f
     <h1>One supply chain for every kind of commerce.</h1>
     <p>From a bricklayer's day rate to a sandwich platter, a software licence, a marketplace order or a pallet of steel — AI Supply Chain finds the best source, prices the true landed cost, enforces policy, and keeps stock, deliveries and crews moving. Explainable at every step, governed by humans on anything that spends money.</p>
     <div class="pills">
-      <span class="pill ok">219 Python tests</span>
-      <span class="pill ok">113 in-app checks</span>
+      <span class="pill ok">Python test suite</span>
+      <span class="pill ok">Lifecycle view checks</span>
       <span class="pill cy">95 REST endpoints</span>
       <span class="pill vi">14 workspaces</span>
       <span class="pill">45 tables</span>
@@ -96,10 +96,10 @@ h2.sec{font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--f
 
   <h2 class="sec">Run it locally</h2>
   <div class="card">
-    <p>No third-party packages. Python 3 + SQLite only. The front end also runs fully offline in any browser using the identical in-browser demo engine.</p>
+    <p>No third-party packages. Python 3 + SQLite only. The offline app uses sample data. Use the Python API for batch dispatch and return quantity checks.</p>
 <pre>cd backend
 python3 run.py --port 8787 --reset        # live API + app at http://127.0.0.1:8787
-python3 -m unittest discover -s tests     # 206 tests — engines, service, commerce, market, hire, contracts, returns, hardening, integrity, integration, HTTP
+python3 -m unittest discover -s tests
 
 python3 tools/export_demo.py              # regenerate offline demo data
 python3 ../tools/build_panel.py           # rebuild offline panel + standalone report</pre>

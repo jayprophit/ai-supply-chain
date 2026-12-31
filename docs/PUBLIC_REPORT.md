@@ -19,10 +19,10 @@ The build continues a long-running Genesis planning thread covering automated pr
 |---|---|
 | Decision engines | Spec matching, landed cost, multi-criteria scoring, policy evaluation, inventory economics, routing, adaptive communications, all-commerce fulfilment scoring |
 | Service layer | End-to-end workflows, digital-twin simulations, domain events, audit log |
-| Persistence | SQLite, 40 tables — suppliers, offers, RFQs, orders, inventory, logistics, robotics, protocols, policies, plus channels, marketplace_offers, workers, delivery_services, labour_bookings, sales_orders and sales_order_items |
+| Persistence | SQLite, 45 tables — suppliers, offers, RFQs, orders, inventory, logistics, robotics, protocols, policies, plus channels, marketplace_offers, workers, delivery_services, labour_bookings, sales_orders and sales_order_items |
 | API | 95 REST endpoints (stdlib `http.server`), static hosting, CORS, safe path handling |
 | Front end | Mobile-first SPA: 14 workspaces (incl. Commerce, Contracts, Recommerce and Labour & services), SVG charts, agent pipeline, sheets, toasts, dark design system |
-| Quality | 219 automated Python tests + 113 in-app JavaScript checks — engines, service workflows, all-commerce flows, a live HTTP server and every view rendered |
+| Quality | Backend discovery, a separate Node lifecycle view test, JavaScript syntax checks and an offline build |
 | Dependencies | **None** — Python 3 standard library + SQLite only |
 
 ---
@@ -57,7 +57,7 @@ Decision engines (pure, no I/O)
 Service layer (SupplyChainService)
   workflows · events · audit · digital twin simulations · explainability
         │
-Persistence — SQLite (40 tables)
+Persistence — SQLite (45 tables)
   suppliers · products · offers · projects · requirements · rfqs · bids · orders
   inventory · stock_movements · shipments · robots · robot_tasks · devices
   protocols · policies · approvals · events · audit_log · ip_registry
@@ -65,7 +65,7 @@ Persistence — SQLite (40 tables)
 HTTP API (95 endpoints, JSON) + static hosting
         │
 Front end SPA (vanilla JS + CSS design system)
-  live API when served over HTTP · identical JS demo engine when offline
+  server mode uses the Python API · offline mode uses a JavaScript demo with sample data
 ```
 
 ### Requirement-to-reorder flow
@@ -230,7 +230,7 @@ python3 tools/export_demo.py              # regenerate frontend/demo-data.js
 python3 ../tools/build_panel.py           # rebuild offline panel + this report
 ```
 
-**Verification:** 219 automated Python tests + 113 in-app JavaScript checks pass on Python 3.14 with SQLite 3.54 and zero third-party packages. Static file serving blocks path traversal; API errors return structured JSON.
+The backend tests include SQLite workflows and a local HTTP server. The Node lifecycle view test checks rendering logic. The offline demo uses synthetic data and does not run Python transactions.
 
 ---
 
