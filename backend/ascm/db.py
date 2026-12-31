@@ -676,9 +676,11 @@ CREATE TABLE IF NOT EXISTS dispatch_proofs (
 CREATE TABLE IF NOT EXISTS receipt_proofs (
     id INTEGER PRIMARY KEY, code TEXT UNIQUE, dispatch_id INTEGER REFERENCES dispatch_proofs(id),
     received_qty REAL DEFAULT 0, damaged_qty REAL DEFAULT 0, missing_qty REAL DEFAULT 0, condition TEXT,
-    received_by TEXT, notes TEXT, evidence_ref TEXT, status TEXT DEFAULT 'received', idempotency_key TEXT, created_at TEXT
+    received_by TEXT, notes TEXT, evidence_ref TEXT, status TEXT DEFAULT 'received', idempotency_key TEXT,
+    request_digest TEXT, restock_inventory_id INTEGER, restocked_qty REAL DEFAULT 0, created_at TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_receipt_idem ON receipt_proofs(idempotency_key) WHERE idempotency_key IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_batch_serial ON stock_batches(serial_no) WHERE serial_no IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_overlap_idem ON commitment_overlaps(idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_dispatch_idem ON dispatch_proofs(idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_offers_product ON offers(product_id);

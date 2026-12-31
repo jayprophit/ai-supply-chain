@@ -80,6 +80,13 @@ class DispatchTests(DispatchBase):
         none = self.s.dispatch_stock({"lines": [{"inventory_id": c_inv, "qty": 1}]})
         self.assertFalse(none["ok"])
 
+    def test_serial_number_uniqueness(self):
+        c_inv, _ = self._cement()
+        self.s.add_stock_batch({"inventory_id": c_inv, "qty": 1, "lot_code": "SN-LOT-1", "serial_no": "SN-UNIQ-001"})
+        with self.assertRaises(ServiceError) as ctx:
+            self.s.add_stock_batch({"inventory_id": c_inv, "qty": 1, "lot_code": "SN-LOT-2", "serial_no": "SN-UNIQ-001"})
+        self.assertEqual(ctx.exception.status, 409)
+
     def test_dispatch_idempotency_prevents_duplicate_consumption(self):
         c_inv, _ = self._cement()
         body = {"idempotency_key": "DSP-KEY-1", "lines": [{"inventory_id": c_inv, "qty": 20}]}
@@ -165,6 +172,26 @@ class DispatchTests(DispatchBase):
         self.assertEqual(rr2["receipt"]["id"], rr1["receipt"]["id"])
         with self.assertRaises(ServiceError):
             self.s.record_receipt(99999, {"received_qty": 1})
+        # receipt idempotency is payload-bound (ASC-DSP-F002 receipt principle)
+        d5 = self.s.dispatch_stock({"lines": [{"inventory_id": c_inv, "qty": 4}]})["dispatch"]
+        self.s.record_receipt(d5["id"], {"received_qty": 4, "idempotency_key": "RCP-PB-1"})
+        with self.assertRaises(ServiceError) as ctx4:
+            self.s.record_receipt(d5["id"], {"received_qty": 4, "condition": "damaged_all", "idempotency_key": "RCP-PB-1"})
+        self.assertEqual(ctx4.exception.status, 409)
+        self.assertIn("conflict", ctx4.exception.message.lower())
+        # ASC-DSP-F006: restock received only on completion; partial never restocks; closed blocks duplicates
+        d6 = self.s.dispatch_stock({"lines": [{"inventory_id": c_inv, "qty": 6}]})["dispatch"]
+        before = next(i for i in self.s.list_inventory() if i["id"] == c_inv)["on_hand"]
+        p1 = self.s.record_receipt(d6["id"], {"received_qty": 3, "restock_inventory_id": c_inv})
+        self.assertEqual(p1["restocked_qty"], 0.0)
+        self.assertEqual(next(i for i in self.s.list_inventory() if i["id"] == c_inv)["on_hand"], before)
+        p2 = self.s.record_receipt(d6["id"], {"received_qty": 2, "missing_qty": 1, "restock_inventory_id": c_inv})
+        self.assertEqual(p2["restocked_qty"], 5.0)
+        self.assertEqual(next(i for i in self.s.list_inventory() if i["id"] == c_inv)["on_hand"], before + 5.0)
+        self.assertEqual(p2["dispatch"]["status"], "discrepancy")
+        with self.assertRaises(ServiceError) as ctx5:
+            self.s.record_receipt(d6["id"], {"received_qty": 1, "restock_inventory_id": c_inv})
+        self.assertEqual(ctx5.exception.status, 409)
 
     def test_dispatch_api(self):
         c_inv, _ = self._cement()

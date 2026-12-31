@@ -1327,7 +1327,10 @@ class CommerceMixin:
             product = self._product(inv["product_id"])
             recall = q1(self.conn, """SELECT id FROM recalls WHERE product_id=? AND status='open'
                          AND (lot_code IS NULL OR lot_code=?) ORDER BY id DESC LIMIT 1""", (product["id"], lot))
-            row = dict(inventory_id=inv["id"], product_id=product["id"], lot_code=lot, serial_no=body.get("serial_no") or None,
+            serial_no = (str(body.get("serial_no")).strip() or None) if body.get("serial_no") not in (None, "") else None
+            if serial_no and q1(self.conn, "SELECT id FROM stock_batches WHERE serial_no=?", (serial_no,)):
+                raise ServiceError(f"Serial number {serial_no} already exists — serials must be unique", 409)
+            row = dict(inventory_id=inv["id"], product_id=product["id"], lot_code=lot, serial_no=serial_no,
                        qty=qty, reserved=0, mfg_date=mfg, expiry_date=expiry, best_before=best,
                        received_at=engines.now_iso(), condition=body.get("condition") or "new",
                        status="recalled" if recall else (body.get("status") or "available"),
@@ -1724,6 +1727,16 @@ class CommerceMixin:
             if alloc["shortfall"] > 1e-6:
                 errors.append({"line": idx + 1, "error": f"insufficient eligible stock: allocated {alloc['allocated']:g}, shortfall {alloc['shortfall']:g}",
                                "excluded": alloc["excluded"]}); continue
+            by_id = {b["id"]: b for b in batches}
+            serial_err = None
+            for al in alloc["allocations"]:
+                bb = by_id.get(al["batch_id"])
+                if bb and bb.get("serial_no"):
+                    rem = float(bb["qty"] or 0) - float(bb["reserved"] or 0)
+                    if abs(al["qty"] - rem) > 1e-6:
+                        serial_err = f"serial-tracked batch {bb['serial_no']} must be dispatched in full ({rem:g}), not {al['qty']:g}"
+            if serial_err:
+                errors.append({"line": idx + 1, "error": serial_err}); continue
             plan.append({"line": idx + 1, "inv": dict(inv), "qty": qty, "allocations": alloc["allocations"],
                          "product": self._product(inv["product_id"])})
         return errors, plan
@@ -1769,7 +1782,7 @@ class CommerceMixin:
                     if a["batch_id"] is None:
                         continue
                     # defence in depth: conditional update inside the same transaction
-                    cur = self.conn.execute("UPDATE stock_batches SET qty = MAX(0, qty - ?) WHERE id=? AND status='available' AND qty >= ?", (a["qty"], a["batch_id"], a["qty"]))
+                    cur = self.conn.execute("UPDATE stock_batches SET qty = MAX(0, qty - ?), status = CASE WHEN serial_no IS NOT NULL AND qty - ? <= 0 THEN 'dispatched' ELSE status END WHERE id=? AND status='available' AND qty >= ?", (a["qty"], a["qty"], a["batch_id"], a["qty"]))
                     if cur.rowcount != 1:
                         raise ServiceError(f"Line {p['line']}: batch {a['lot_code']} changed during dispatch — transaction aborted")
                 self.conn.execute("UPDATE inventory SET on_hand = MAX(0, on_hand - ?), updated_at=? WHERE id=?", (p["qty"], now, inv["id"]))
@@ -1809,19 +1822,11 @@ class CommerceMixin:
                                          "lines": saved_lines, "total_qty": total_qty, "status": "dispatched", "created_at": now}}
 
     def record_receipt(self, dispatch_id, body):
-        """ASC-DSP-F005: partial/multiple receipts with cumulative conservation and receipt idempotency."""
+        """ASC-DSP-F005/F006: partial/multiple receipts, payload-bound idempotency, atomic destination restocking."""
         body = body or {}
         d = q1(self.conn, "SELECT * FROM dispatch_proofs WHERE id=?", (int(dispatch_id),))
         if not d:
             raise ServiceError("Unknown dispatch", 404)
-        idem = (str(body.get("idempotency_key") or "").strip() or None)
-        if idem:
-            ex = q1(self.conn, "SELECT * FROM receipt_proofs WHERE idempotency_key=?", (idem,))
-            if ex:
-                return {"ok": True, "idempotent_replay": True, "receipt": ex,
-                        "dispatch": q1(self.conn, "SELECT id, code, status FROM dispatch_proofs WHERE id=?", (ex["dispatch_id"],))}
-        if d["status"] in ("received", "discrepancy"):
-            raise ServiceError(f"Dispatch {d['code']} is already closed ({d['status']})", 409)
         try:
             received = float(body.get("received_qty") if body.get("received_qty") not in (None, "") else 0)
             damaged = float(body.get("damaged_qty") or 0)
@@ -1832,10 +1837,31 @@ class CommerceMixin:
             raise ServiceError("Quantities cannot be negative", 422)
         if received + damaged + missing <= 0:
             raise ServiceError("Receipt event must contain a positive quantity", 422)
+        idem = (str(body.get("idempotency_key") or "").strip() or None)
+        restock_inv_id = body.get("restock_inventory_id")
+        try:
+            restock_int = int(restock_inv_id) if restock_inv_id not in (None, "") else None
+        except (TypeError, ValueError):
+            raise ServiceError("restock_inventory_id must be an integer", 422)
+        req_digest = self._hash_payload({"dispatch_id": int(dispatch_id), "received": round(received, 4), "damaged": round(damaged, 4),
+                                         "missing": round(missing, 4), "received_by": str(body.get("received_by") or "customer"),
+                                         "condition": body.get("condition") or "as dispatched",
+                                         "restock_inventory_id": restock_int})
+        if idem:
+            ex = q1(self.conn, "SELECT * FROM receipt_proofs WHERE idempotency_key=?", (idem,))
+            if ex:
+                if (ex.get("request_digest") or "") != req_digest:
+                    raise ServiceError("Receipt idempotency conflict: key already used with a different receipt payload", 409)
+                return {"ok": True, "idempotent_replay": True, "receipt": ex,
+                        "dispatch": q1(self.conn, "SELECT id, code, status FROM dispatch_proofs WHERE id=?", (ex["dispatch_id"],))}
+        if d["status"] in ("received", "discrepancy"):
+            raise ServiceError(f"Dispatch {d['code']} is already closed ({d['status']})", 409)
         self.conn.commit()
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             cur_d = self.conn.execute("SELECT * FROM dispatch_proofs WHERE id=?", (int(dispatch_id),)).fetchone()
+            if cur_d["status"] in ("received", "discrepancy"):
+                raise ServiceError(f"Dispatch {cur_d['code']} is already closed ({cur_d['status']})", 409)
             prior = self.conn.execute("SELECT COALESCE(SUM(received_qty),0), COALESCE(SUM(damaged_qty),0), COALESCE(SUM(missing_qty),0) FROM receipt_proofs WHERE dispatch_id=?", (int(dispatch_id),)).fetchone()
             cum_r = float(prior[0] or 0) + received
             cum_d = float(prior[1] or 0) + damaged
@@ -1843,20 +1869,31 @@ class CommerceMixin:
             total_disp = float(cur_d["total_qty"] or 0)
             cum_total = round(cum_r + cum_d + cum_m, 4)
             if cum_total > total_disp + 1e-6:
-                self.conn.rollback()
                 raise ServiceError(f"Cumulative receipts {cum_total:g} would exceed dispatched quantity {total_disp:g}", 422)
             outstanding = round(total_disp - cum_total, 4)
             if outstanding <= 1e-6:
-                status = "received" if (cum_d + cum_m) <= 1e-6 else "discrepancy"
+                dt_status = "received" if (cum_d + cum_m) <= 1e-6 else "discrepancy"
+                rec_status = dt_status
             else:
-                status = "partially_received"
-            dt_status = {"partially_received": "partially_received", "received": "received", "discrepancy": "discrepancy"}[status]
+                dt_status = "partially_received"
+                rec_status = "partially_received"
+            restocked_qty = 0.0
+            if outstanding <= 1e-6 and restock_int is not None and cum_r > 0:
+                # ASC-DSP-F006: restock received (undamaged, non-missing) quantity only, inside the same transaction
+                dest_inv = self.conn.execute("SELECT * FROM inventory WHERE id=?", (restock_int,)).fetchone()
+                if not dest_inv:
+                    raise ServiceError("Unknown restock destination inventory item", 404)
+                restocked_qty = round(cum_r, 4)
+                now_r = engines.now_iso()
+                self.conn.execute("UPDATE inventory SET on_hand = on_hand + ?, updated_at=? WHERE id=?", (restocked_qty, now_r, restock_int))
+                self.conn.execute("INSERT INTO stock_movements (inventory_id, type, qty, reference, reason, created_at) VALUES (?,?,?,?,?,?)",
+                                  (restock_int, "in", restocked_qty, self._next_doc("receipt_proofs", "RCP"), f"Receipt restock for dispatch {cur_d['code']} (received qty only; damaged/missing excluded)", now_r))
             rcode = self._next_doc("receipt_proofs", "RCP")
             received_by = str(body.get("received_by") or "customer").strip() or "customer"
-            cur = self.conn.execute("INSERT INTO receipt_proofs (code, dispatch_id, received_qty, damaged_qty, missing_qty, condition, received_by, notes, evidence_ref, status, idempotency_key, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            cur = self.conn.execute("INSERT INTO receipt_proofs (code, dispatch_id, received_qty, damaged_qty, missing_qty, condition, received_by, notes, evidence_ref, status, idempotency_key, request_digest, restock_inventory_id, restocked_qty, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                                     (rcode, int(dispatch_id), round(received, 4), round(damaged, 4), round(missing, 4),
                                      body.get("condition") or "as dispatched", received_by, (body.get("notes") or "").strip() or None,
-                                     body.get("evidence_ref"), "received" if outstanding <= 1e-6 and (cum_d + cum_m) <= 1e-6 else ("discrepancy" if outstanding <= 1e-6 else "partially_received"), idem, engines.now_iso()))
+                                     body.get("evidence_ref"), rec_status, idem, req_digest, restock_int, restocked_qty, engines.now_iso()))
             rid = cur.lastrowid
             self.conn.execute("UPDATE dispatch_proofs SET status=? WHERE id=?", (dt_status, int(dispatch_id)))
             self.conn.commit()
@@ -1878,6 +1915,7 @@ class CommerceMixin:
         self._audit(received_by, "receipt.record", "dispatch", d["id"], rcode)
         return {"ok": True, "receipt": q1(self.conn, "SELECT * FROM receipt_proofs WHERE id=?", (rid,)),
                 "dispatch": q1(self.conn, "SELECT id, code, status FROM dispatch_proofs WHERE id=?", (d["id"],)),
+                "restocked_qty": restocked_qty,
                 "cumulative": {"received": round(cum_r, 4), "damaged": round(cum_d, 4), "missing": round(cum_m, 4), "outstanding": outstanding}}
 
     def list_dispatches(self):
