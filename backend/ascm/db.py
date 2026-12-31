@@ -670,14 +670,15 @@ CREATE TABLE IF NOT EXISTS commitment_overlaps (
 );
 CREATE TABLE IF NOT EXISTS dispatch_proofs (
     id INTEGER PRIMARY KEY, code TEXT UNIQUE, reference TEXT, dispatched_by TEXT, evidence_ref TEXT,
-    payload_hash TEXT, lines TEXT DEFAULT '[]', total_qty REAL DEFAULT 0, status TEXT DEFAULT 'dispatched',
+    payload_hash TEXT, request_digest TEXT, lines TEXT DEFAULT '[]', total_qty REAL DEFAULT 0, status TEXT DEFAULT 'dispatched',
     idempotency_key TEXT, created_at TEXT
 );
 CREATE TABLE IF NOT EXISTS receipt_proofs (
     id INTEGER PRIMARY KEY, code TEXT UNIQUE, dispatch_id INTEGER REFERENCES dispatch_proofs(id),
     received_qty REAL DEFAULT 0, damaged_qty REAL DEFAULT 0, missing_qty REAL DEFAULT 0, condition TEXT,
-    received_by TEXT, notes TEXT, evidence_ref TEXT, status TEXT DEFAULT 'received', created_at TEXT
+    received_by TEXT, notes TEXT, evidence_ref TEXT, status TEXT DEFAULT 'received', idempotency_key TEXT, created_at TEXT
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_receipt_idem ON receipt_proofs(idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_overlap_idem ON commitment_overlaps(idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_dispatch_idem ON dispatch_proofs(idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_offers_product ON offers(product_id);

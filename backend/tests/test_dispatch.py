@@ -90,6 +90,45 @@ class DispatchTests(DispatchBase):
         self.assertEqual(r2["dispatch"]["id"], r1["dispatch"]["id"])
         inv = next(i for i in self.s.list_inventory() if i["id"] == c_inv)
         self.assertEqual(inv["on_hand"], 120.0)   # deducted once only
+        with self.assertRaises(ServiceError) as ctx:
+            self.s.dispatch_stock({"idempotency_key": "DSP-KEY-1", "lines": [{"inventory_id": c_inv, "qty": 25}]})
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertIn("conflict", ctx.exception.message.lower())
+        self.assertEqual(next(i for i in self.s.list_inventory() if i["id"] == c_inv)["on_hand"], 120.0)
+        self.assertEqual(len(self.s.list_dispatches()), 1)
+
+    def test_concurrent_dispatch_race_never_oversells(self):
+        fd, path = tempfile.mkstemp(suffix=".db")
+        os.close(fd)
+        try:
+            a = SupplyChainService(path, reset=True)
+            b = SupplyChainService(path)
+            c_inv = next(i for i in a.list_inventory() if i["product_id"] == 1002 and i["warehouse"].startswith("Central"))["id"]
+            results, errors = [], []
+            barrier = threading.Barrier(2)
+
+            def worker(svc, ref):
+                try:
+                    barrier.wait(timeout=5)
+                    results.append(svc.dispatch_stock({"reference": ref, "lines": [{"inventory_id": c_inv, "qty": 80}]}))
+                except Exception as exc:
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=worker, args=(a, "RACE-A")); t2 = threading.Thread(target=worker, args=(b, "RACE-B"))
+            t1.start(); t2.start(); t1.join(15); t2.join(15)
+            self.assertEqual(errors, [])
+            self.assertEqual(len(results), 2)
+            self.assertEqual(sum(1 for r in results if r.get("ok")), 1)
+            inv = next(i for i in a.list_inventory() if i["id"] == c_inv)
+            self.assertEqual(inv["on_hand"], 60.0)
+            batches = a.list_stock_batches(1002)
+            self.assertEqual(sum(float(x["qty"]) for x in batches), 60.0)
+            self.assertTrue(all(float(x["qty"]) >= 0 for x in batches))
+            self.assertEqual(len(a.list_dispatches()), 1)
+            a.close(); b.close()
+        finally:
+            if os.path.exists(path):
+                os.unlink(path)
 
     def test_receipt_reconciliation_and_discrepancy(self):
         c_inv, _ = self._cement()
@@ -106,10 +145,24 @@ class DispatchTests(DispatchBase):
         self.assertEqual(disc["receipt"]["status"], "discrepancy")
         self.assertEqual(disc["dispatch"]["status"], "discrepancy")
         d3 = self.s.dispatch_stock({"lines": [{"inventory_id": c_inv, "qty": 10}]})["dispatch"]
+        part = self.s.record_receipt(d3["id"], {"received_qty": 6})
+        self.assertEqual(part["dispatch"]["status"], "partially_received")
+        self.assertEqual(part["cumulative"]["outstanding"], 4.0)
         with self.assertRaises(ServiceError) as ctx2:
-            self.s.record_receipt(d3["id"], {"received_qty": 9})   # 9 != 10
+            self.s.record_receipt(d3["id"], {"received_qty": 5})   # 6 + 5 > 10
         self.assertEqual(ctx2.exception.status, 422)
-        self.assertIn("does not reconcile", ctx2.exception.message)
+        self.assertIn("exceed", ctx2.exception.message)
+        rest = self.s.record_receipt(d3["id"], {"received_qty": 4})
+        self.assertEqual(rest["dispatch"]["status"], "received")
+        self.assertEqual(rest["cumulative"]["outstanding"], 0.0)
+        with self.assertRaises(ServiceError) as ctx3:
+            self.s.record_receipt(d3["id"], {"received_qty": 1})   # already closed
+        self.assertEqual(ctx3.exception.status, 409)
+        d4 = self.s.dispatch_stock({"lines": [{"inventory_id": c_inv, "qty": 3}]})["dispatch"]
+        rr1 = self.s.record_receipt(d4["id"], {"received_qty": 3, "idempotency_key": "RCP-K1"})
+        rr2 = self.s.record_receipt(d4["id"], {"received_qty": 3, "idempotency_key": "RCP-K1"})
+        self.assertTrue(rr2.get("idempotent_replay"))
+        self.assertEqual(rr2["receipt"]["id"], rr1["receipt"]["id"])
         with self.assertRaises(ServiceError):
             self.s.record_receipt(99999, {"received_qty": 1})
 

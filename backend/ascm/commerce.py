@@ -1696,24 +1696,8 @@ class CommerceMixin:
         import hashlib
         return hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
-    def dispatch_stock(self, body):
-        body = body or {}
-        lines = body.get("lines") or []
-        if not lines:
-            raise ServiceError("At least one dispatch line is required", 422)
-        dispatched_by = str(body.get("dispatched_by") or "warehouse").strip() or "warehouse"
-        reference = str(body.get("reference") or "").strip() or None
-        evidence_ref = str(body.get("evidence_ref") or "").strip() or None
-        strategy = str(body.get("strategy") or "fefo").lower()
-        if strategy not in engines.ALLOCATION_STRATEGIES:
-            raise ServiceError("strategy must be fefo, fifo or lifo", 422)
-        idem = (str(body.get("idempotency_key") or "").strip() or None)
-        if idem:
-            ex = q1(self.conn, "SELECT * FROM dispatch_proofs WHERE idempotency_key=?", (idem,))
-            if ex:
-                row = dict(ex); row["lines"] = engines.jloads(ex["lines"], [])
-                return {"ok": True, "idempotent_replay": True, "dispatch": row}
-        # Phase 1 — validate EVERY line and build the full allocation plan before any write.
+    def _dispatch_plan(self, lines, strategy):
+        """Validate every line and allocate lots. Called INSIDE the write transaction (ASC-DSP-F001)."""
         errors, plan = [], []
         for idx, ln in enumerate(lines):
             try:
@@ -1742,20 +1726,49 @@ class CommerceMixin:
                                "excluded": alloc["excluded"]}); continue
             plan.append({"line": idx + 1, "inv": dict(inv), "qty": qty, "allocations": alloc["allocations"],
                          "product": self._product(inv["product_id"])})
-        if errors:
-            return {"ok": False, "message": "Dispatch rejected as a whole — no stock was consumed", "errors": errors}
-        # Phase 2 — apply the whole plan atomically.
-        now = engines.now_iso()
-        dcode = self._next_doc("dispatch_proofs", "DSP")
-        saved_lines = []
+        return errors, plan
+
+    def dispatch_stock(self, body):
+        body = body or {}
+        lines = body.get("lines") or []
+        if not lines:
+            raise ServiceError("At least one dispatch line is required", 422)
+        dispatched_by = str(body.get("dispatched_by") or "warehouse").strip() or "warehouse"
+        reference = str(body.get("reference") or "").strip() or None
+        evidence_ref = str(body.get("evidence_ref") or "").strip() or None
+        strategy = str(body.get("strategy") or "fefo").lower()
+        if strategy not in engines.ALLOCATION_STRATEGIES:
+            raise ServiceError("strategy must be fefo, fifo or lifo", 422)
+        idem = (str(body.get("idempotency_key") or "").strip() or None)
+        req_sig = sorted([(int(l.get("inventory_id") or 0), round(float(l.get("qty") or 0), 6)) for l in lines if isinstance(l, dict)])
+        request_digest = self._hash_payload({"lines": req_sig, "reference": reference, "dispatched_by": dispatched_by,
+                                             "evidence_ref": evidence_ref, "strategy": strategy})
+        # ASC-DSP-F001: acquire the write transaction BEFORE reading, validating or allocating any stock.
         self.conn.commit()
         self.conn.execute("BEGIN IMMEDIATE")
         try:
+            if idem:
+                ex = self.conn.execute("SELECT * FROM dispatch_proofs WHERE idempotency_key=?", (idem,)).fetchone()
+                if ex:
+                    if (ex["request_digest"] or "") != request_digest:   # ASC-DSP-F002: payload-bound idempotency
+                        self.conn.rollback()
+                        raise ServiceError("Idempotency key conflict: this key was already used with a different dispatch payload", 409)
+                    row = dict(ex); row["lines"] = engines.jloads(ex["lines"], [])
+                    self.conn.commit()
+                    return {"ok": True, "idempotent_replay": True, "dispatch": row}
+            errors, plan = self._dispatch_plan(lines, strategy)
+            if errors:
+                self.conn.rollback()
+                return {"ok": False, "message": "Dispatch rejected as a whole — no stock was consumed", "errors": errors}
+            now = engines.now_iso()
+            dcode = self._next_doc("dispatch_proofs", "DSP")
+            saved_lines = []
             for p in plan:
                 inv = p["inv"]
                 for a in p["allocations"]:
                     if a["batch_id"] is None:
                         continue
+                    # defence in depth: conditional update inside the same transaction
                     cur = self.conn.execute("UPDATE stock_batches SET qty = MAX(0, qty - ?) WHERE id=? AND status='available' AND qty >= ?", (a["qty"], a["batch_id"], a["qty"]))
                     if cur.rowcount != 1:
                         raise ServiceError(f"Line {p['line']}: batch {a['lot_code']} changed during dispatch — transaction aborted")
@@ -1768,34 +1781,47 @@ class CommerceMixin:
             total_qty = round(sum(p["qty"] for p in plan), 4)
             payload_hash = self._hash_payload({"lines": saved_lines, "reference": reference, "dispatched_by": dispatched_by,
                                                "evidence_ref": evidence_ref, "total_qty": total_qty})
-            cur = self.conn.execute("INSERT INTO dispatch_proofs (code, reference, dispatched_by, evidence_ref, payload_hash, lines, total_qty, status, idempotency_key, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                                    (dcode, reference, dispatched_by, evidence_ref, payload_hash, json.dumps(saved_lines), total_qty, "dispatched", idem, now))
+            cur = self.conn.execute("INSERT INTO dispatch_proofs (code, reference, dispatched_by, evidence_ref, payload_hash, request_digest, lines, total_qty, status, idempotency_key, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                                    (dcode, reference, dispatched_by, evidence_ref, payload_hash, request_digest, json.dumps(saved_lines), total_qty, "dispatched", idem, now))
             did = cur.lastrowid
             self.conn.commit()
         except ServiceError:
-            self.conn.rollback()
+            try:
+                self.conn.rollback()
+            except Exception:
+                pass
             raise
         except Exception as exc:
-            self.conn.rollback()
+            try:
+                self.conn.rollback()
+            except Exception:
+                pass
             if idem:
                 ex = q1(self.conn, "SELECT * FROM dispatch_proofs WHERE idempotency_key=?", (idem,))
-                if ex:
+                if ex and (ex["request_digest"] or "") == request_digest:
                     row = dict(ex); row["lines"] = engines.jloads(ex["lines"], [])
                     return {"ok": True, "idempotent_replay": True, "dispatch": row}
             raise exc
         self._event("DispatchRecorded", "dispatch", did, f"{dcode} dispatched {total_qty:g} unit(s) across {len(saved_lines)} line(s) by {dispatched_by}; proof hash {payload_hash[:12]}…", "success")
         self._audit(dispatched_by, "dispatch.record", "dispatch", did, f"{dcode} {payload_hash[:12]}")
         return {"ok": True, "dispatch": {"id": did, "code": dcode, "reference": reference, "dispatched_by": dispatched_by,
-                                         "evidence_ref": evidence_ref, "payload_hash": payload_hash, "lines": saved_lines,
-                                         "total_qty": total_qty, "status": "dispatched", "created_at": now}}
+                                         "evidence_ref": evidence_ref, "payload_hash": payload_hash, "request_digest": request_digest,
+                                         "lines": saved_lines, "total_qty": total_qty, "status": "dispatched", "created_at": now}}
 
     def record_receipt(self, dispatch_id, body):
+        """ASC-DSP-F005: partial/multiple receipts with cumulative conservation and receipt idempotency."""
         body = body or {}
         d = q1(self.conn, "SELECT * FROM dispatch_proofs WHERE id=?", (int(dispatch_id),))
         if not d:
             raise ServiceError("Unknown dispatch", 404)
-        if d["status"] != "dispatched":
-            raise ServiceError(f"Dispatch {d['code']} already has a receipt ({d['status']})", 409)
+        idem = (str(body.get("idempotency_key") or "").strip() or None)
+        if idem:
+            ex = q1(self.conn, "SELECT * FROM receipt_proofs WHERE idempotency_key=?", (idem,))
+            if ex:
+                return {"ok": True, "idempotent_replay": True, "receipt": ex,
+                        "dispatch": q1(self.conn, "SELECT id, code, status FROM dispatch_proofs WHERE id=?", (ex["dispatch_id"],))}
+        if d["status"] in ("received", "discrepancy"):
+            raise ServiceError(f"Dispatch {d['code']} is already closed ({d['status']})", 409)
         try:
             received = float(body.get("received_qty") if body.get("received_qty") not in (None, "") else 0)
             damaged = float(body.get("damaged_qty") or 0)
@@ -1804,22 +1830,55 @@ class CommerceMixin:
             raise ServiceError("received_qty, damaged_qty and missing_qty must be numeric", 422)
         if min(received, damaged, missing) < 0:
             raise ServiceError("Quantities cannot be negative", 422)
-        total = round(received + damaged + missing, 4)
-        if abs(total - float(d["total_qty"] or 0)) > 1e-6:
-            raise ServiceError(f"Receipt does not reconcile: received + damaged + missing = {total:g} vs dispatched {float(d['total_qty'] or 0):g}", 422)
-        status = "received" if damaged <= 1e-9 and missing <= 1e-9 else "discrepancy"
-        received_by = str(body.get("received_by") or "customer").strip() or "customer"
-        rcode = self._next_doc("receipt_proofs", "RCP")
-        rid = insert(self.conn, "receipt_proofs", dict(code=rcode, dispatch_id=d["id"], received_qty=round(received, 4),
-                                                       damaged_qty=round(damaged, 4), missing_qty=round(missing, 4),
-                                                       condition=(body.get("condition") or "as dispatched"), received_by=received_by,
-                                                       notes=(body.get("notes") or "").strip() or None, evidence_ref=body.get("evidence_ref"),
-                                                       status=status, created_at=engines.now_iso()))
-        execute(self.conn, "UPDATE dispatch_proofs SET status=? WHERE id=?", (status, d["id"]))
-        self._event("ReceiptRecorded", "dispatch", d["id"], f"{rcode} for {d['code']} — received {received:g}, damaged {damaged:g}, missing {missing:g} ({status}).", "success" if status == "received" else "warning")
+        if received + damaged + missing <= 0:
+            raise ServiceError("Receipt event must contain a positive quantity", 422)
+        self.conn.commit()
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur_d = self.conn.execute("SELECT * FROM dispatch_proofs WHERE id=?", (int(dispatch_id),)).fetchone()
+            prior = self.conn.execute("SELECT COALESCE(SUM(received_qty),0), COALESCE(SUM(damaged_qty),0), COALESCE(SUM(missing_qty),0) FROM receipt_proofs WHERE dispatch_id=?", (int(dispatch_id),)).fetchone()
+            cum_r = float(prior[0] or 0) + received
+            cum_d = float(prior[1] or 0) + damaged
+            cum_m = float(prior[2] or 0) + missing
+            total_disp = float(cur_d["total_qty"] or 0)
+            cum_total = round(cum_r + cum_d + cum_m, 4)
+            if cum_total > total_disp + 1e-6:
+                self.conn.rollback()
+                raise ServiceError(f"Cumulative receipts {cum_total:g} would exceed dispatched quantity {total_disp:g}", 422)
+            outstanding = round(total_disp - cum_total, 4)
+            if outstanding <= 1e-6:
+                status = "received" if (cum_d + cum_m) <= 1e-6 else "discrepancy"
+            else:
+                status = "partially_received"
+            dt_status = {"partially_received": "partially_received", "received": "received", "discrepancy": "discrepancy"}[status]
+            rcode = self._next_doc("receipt_proofs", "RCP")
+            received_by = str(body.get("received_by") or "customer").strip() or "customer"
+            cur = self.conn.execute("INSERT INTO receipt_proofs (code, dispatch_id, received_qty, damaged_qty, missing_qty, condition, received_by, notes, evidence_ref, status, idempotency_key, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                                    (rcode, int(dispatch_id), round(received, 4), round(damaged, 4), round(missing, 4),
+                                     body.get("condition") or "as dispatched", received_by, (body.get("notes") or "").strip() or None,
+                                     body.get("evidence_ref"), "received" if outstanding <= 1e-6 and (cum_d + cum_m) <= 1e-6 else ("discrepancy" if outstanding <= 1e-6 else "partially_received"), idem, engines.now_iso()))
+            rid = cur.lastrowid
+            self.conn.execute("UPDATE dispatch_proofs SET status=? WHERE id=?", (dt_status, int(dispatch_id)))
+            self.conn.commit()
+        except ServiceError:
+            try:
+                self.conn.rollback()
+            except Exception:
+                pass
+            raise
+        except Exception:
+            try:
+                self.conn.rollback()
+            except Exception:
+                pass
+            raise
+        self._event("ReceiptRecorded", "dispatch", d["id"],
+                    f"{rcode} for {d['code']} — received {received:g}, damaged {damaged:g}, missing {missing:g}; outstanding {outstanding:g} ({dt_status}).",
+                    "success" if dt_status == "received" else "warning")
         self._audit(received_by, "receipt.record", "dispatch", d["id"], rcode)
         return {"ok": True, "receipt": q1(self.conn, "SELECT * FROM receipt_proofs WHERE id=?", (rid,)),
-                "dispatch": q1(self.conn, "SELECT id, code, status FROM dispatch_proofs WHERE id=?", (d["id"],))}
+                "dispatch": q1(self.conn, "SELECT id, code, status FROM dispatch_proofs WHERE id=?", (d["id"],)),
+                "cumulative": {"received": round(cum_r, 4), "damaged": round(cum_d, 4), "missing": round(cum_m, 4), "outstanding": outstanding}}
 
     def list_dispatches(self):
         rows = q(self.conn, "SELECT * FROM dispatch_proofs ORDER BY id DESC LIMIT 50")
